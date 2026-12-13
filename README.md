@@ -204,6 +204,8 @@ git -C upstream/DeskPad apply "$PWD/patches/deskpad-c3349f0.patch"
 
 若現場沒有可鎖定 5GHz Channel 149 的路由器、只能使用 **macOS 原生 Sidecar**（螢幕上限 60Hz），可使用此輕量級 re-export 包裝層，不須重編完整 PlayTools / SwordRPC 或啟動 Sunshine：
 
+- **系統環境說明**：
+  - 本方案於 **Apple Silicon + macOS 27.0.1** 實測確認，Sidecar 已原生支援將多指手指觸控（實測最高 5 指、~115–120 Hz）直通轉發進 PlayCover / UIKit 視窗；若使用較舊版本 macOS 且 Sidecar 不支援手指多點觸控，請改用本倉庫主方案（Sunshine + VoidLink + `RemoteTouchBridge`）。
 - **運作原理**：
   - 實測 Sidecar 送進 PlayCover（UIKit）的原生物理觸控採樣率已達 **~115–120 Hz**（`p50 ≈ 8.4 ms`）。
   - 遊戲選單／載入（`<= 60 Hz`）維持 **100% 原生 `CADisplayLink` VSync**，不掉幀、不耗資源。
