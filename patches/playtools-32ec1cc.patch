@@ -1,0 +1,868 @@
+diff --git a/PlayTools.xcodeproj/project.pbxproj b/PlayTools.xcodeproj/project.pbxproj
+index 555e944..92b883f 100644
+--- a/PlayTools.xcodeproj/project.pbxproj
++++ b/PlayTools.xcodeproj/project.pbxproj
+@@ -59,6 +59,7 @@
+ 		AA7197A3287A481500623C15 /* CircleMenuButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71978F287A481500623C15 /* CircleMenuButton.swift */; };
+ 		AA7197A9287A481500623C15 /* PlayInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA719797287A481500623C15 /* PlayInfo.swift */; };
+ 		AA7197AA287A481500623C15 /* Toast.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA719798287A481500623C15 /* Toast.swift */; };
++		AA7197AB287A481500623C16 /* RemoteTouchBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA719798287A481500623C16 /* RemoteTouchBridge.swift */; };
+ 		AA7197AB287A481500623C15 /* Element.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71979A287A481500623C15 /* Element.swift */; };
+ 		AA7197AD287A481500623C15 /* EditorController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71979C287A481500623C15 /* EditorController.swift */; };
+ 		AA7197AE287A481500623C15 /* EditorCircleMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA71979D287A481500623C15 /* EditorCircleMenu.swift */; };
+@@ -159,6 +160,7 @@
+ 		AA71978F287A481500623C15 /* CircleMenuButton.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CircleMenuButton.swift; sourceTree = "<group>"; };
+ 		AA719797287A481500623C15 /* PlayInfo.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlayInfo.swift; sourceTree = "<group>"; };
+ 		AA719798287A481500623C15 /* Toast.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Toast.swift; sourceTree = "<group>"; };
++		AA719798287A481500623C16 /* RemoteTouchBridge.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RemoteTouchBridge.swift; sourceTree = "<group>"; };
+ 		AA71979A287A481500623C15 /* Element.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Element.swift; sourceTree = "<group>"; };
+ 		AA71979C287A481500623C15 /* EditorController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EditorController.swift; sourceTree = "<group>"; };
+ 		AA71979D287A481500623C15 /* EditorCircleMenu.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EditorCircleMenu.swift; sourceTree = "<group>"; };
+@@ -482,6 +484,7 @@
+ 			children = (
+ 				AA719797287A481500623C15 /* PlayInfo.swift */,
+ 				AA719798287A481500623C15 /* Toast.swift */,
++				AA719798287A481500623C16 /* RemoteTouchBridge.swift */,
+ 				6E7663A428D0FEBE00DE4AF9 /* AKPluginLoader.swift */,
+ 				B46C02C62C634AB5007637AB /* BatteryLevel.m */,
+ 				B46C02C82C634C60007637AB /* BatteryLevel.h */,
+@@ -752,6 +755,7 @@
+ 				9562D1732AB52416002C329D /* EditorKeyboardEventAdapter.swift in Sources */,
+ 				9562D1752AB52479002C329D /* EditorMouseEventAdapter.swift in Sources */,
+ 				AA7197AA287A481500623C15 /* Toast.swift in Sources */,
++				AA7197AB287A481500623C16 /* RemoteTouchBridge.swift in Sources */,
+ 				AA719789287A480D00623C15 /* PlayInput.swift in Sources */,
+ 				AA71970B287A44D200623C15 /* PlayLoader.m in Sources */,
+ 				9555ED332C058E36006E469C /* DebugController.swift in Sources */,
+diff --git a/PlayTools/Controls/PTFakeTouch/Additions/IOHIDEvent+KIF.m b/PlayTools/Controls/PTFakeTouch/Additions/IOHIDEvent+KIF.m
+index d462856..926c8a1 100644
+--- a/PlayTools/Controls/PTFakeTouch/Additions/IOHIDEvent+KIF.m
++++ b/PlayTools/Controls/PTFakeTouch/Additions/IOHIDEvent+KIF.m
+@@ -160,11 +160,39 @@ IOHIDEventRef kif_IOHIDEventWithTouches(NSArray *touches) {
+     IOHIDEventSetIntegerValue(handEvent, kIOHIDEventFieldDigitizerIsDisplayIntegrated, true);
+ 
+     for (UITouch *touch in touches) {
+-        uint32_t eventMask = (touch.phase == UITouchPhaseMoved) ? kIOHIDDigitizerEventPosition : (kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch);
+-        uint32_t isTouching = (touch.phase == UITouchPhaseEnded) ? 0 : 1;
++        // Set eventMask and touch/range state based on actual touch phase.
++        // These must accurately reflect the UITouch.phase so that game-side
++        // validation (e.g. Tencent anti-automation) does not flag the IO HID
++        // event as inconsistent with the UIKit touch state.
++        uint32_t eventMask;
++        uint32_t isTouching;
++        switch (touch.phase) {
++            case UITouchPhaseMoved:
++                eventMask = kIOHIDDigitizerEventPosition;
++                isTouching = 1;
++                break;
++            case UITouchPhaseEnded:
++            case UITouchPhaseCancelled:
++                eventMask = kIOHIDDigitizerEventTouch;
++                isTouching = 0;
++                break;
++            default: // Began / Stationary
++                eventMask = kIOHIDDigitizerEventRange | kIOHIDDigitizerEventTouch;
++                isTouching = 1;
++                break;
++        }
++
+         CGPoint touchLocation = [touch locationInView:touch.window];
++
++        // Each finger gets its own timestamp for more realistic HID events.
++        // Real multi-touch hardware fires independent events per finger.
++        uint64_t fingerTime = mach_absolute_time();
++        AbsoluteTime fingerTimestamp;
++        fingerTimestamp.hi = (UInt32)(fingerTime >> 32);
++        fingerTimestamp.lo = (UInt32)(fingerTime);
++
+         IOHIDEventRef fingerEvent = IOHIDEventCreateDigitizerFingerEventWithQuality(kCFAllocatorDefault, // allocator
+-                                                                                    timeStamp, // timestamp
++                                                                                    fingerTimestamp, // finger timestamp
+                                                                                     (UInt32)[touches indexOfObject:touch] + 1, //index
+                                                                                     2, // identity
+                                                                                     eventMask, // eventMask
+diff --git a/PlayTools/Controls/PTFakeTouch/Additions/UITouch-KIFAdditions.m b/PlayTools/Controls/PTFakeTouch/Additions/UITouch-KIFAdditions.m
+index 4776716..41f1dd9 100644
+--- a/PlayTools/Controls/PTFakeTouch/Additions/UITouch-KIFAdditions.m
++++ b/PlayTools/Controls/PTFakeTouch/Additions/UITouch-KIFAdditions.m
+@@ -95,6 +95,10 @@ - (void)setPhaseAndUpdateTimestamp:(UITouchPhase)phase
+     //DLog(@"setPhaseAndUpdateTimestamp : %ld",(long)phase);
+     [self setTimestamp: [[NSProcessInfo processInfo] systemUptime]];
+     [self setPhase:phase];
++    // Update the IOHIDEvent to match the new phase.
++    // Some games validate IOHIDEvent.eventMask against UITouch.phase,
++    // so keeping them in sync is critical for fake touch acceptance.
++    [self kif_setHidEvent];
+ }
+ 
+ - (void)kif_setHidEvent {
+diff --git a/PlayTools/Controls/PTFakeTouch/NSObject+Swizzle.m b/PlayTools/Controls/PTFakeTouch/NSObject+Swizzle.m
+index 6796b2b..e3e1bc3 100644
+--- a/PlayTools/Controls/PTFakeTouch/NSObject+Swizzle.m
++++ b/PlayTools/Controls/PTFakeTouch/NSObject+Swizzle.m
+@@ -15,6 +15,169 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <CoreMotion/CoreMotion.h>
+ #import <GameController/GameController.h>
++#import <QuartzCore/QuartzCore.h>
++#import <objc/message.h>
++#import <math.h>
++
++static void pt_fpsDiagLog(NSString *line) {
++    static NSString *logPath = nil;
++    static NSObject *lockObj = nil;
++    static NSInteger lineCount = 0;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        const char *env = getenv("PLAYTOOLS_FPS_DIAG");
++        if (!env || env[0] == '\0' || strcmp(env, "0") == 0) {
++            return;
++        }
++        lockObj = [[NSObject alloc] init];
++        if (env[0] == '/') {
++            logPath = [NSString stringWithUTF8String:env];
++        } else {
++            logPath = [NSString stringWithFormat:@"/Users/%@/Library/Containers/io.playcover.PlayCover/fps_diag.txt", NSUserName()];
++        }
++        [@"" writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    });
++    if (!logPath || !line) return;
++    @synchronized(lockObj) {
++        if (lineCount >= 80) return;
++        lineCount++;
++        NSString *entry = [line stringByAppendingString:@"\n"];
++        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
++        if (!fh) {
++            [entry writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
++            return;
++        }
++        [fh seekToEndOfFile];
++        NSData *data = [entry dataUsingEncoding:NSUTF8StringEncoding];
++        if (data) {
++            [fh writeData:data];
++        }
++        [fh closeFile];
++    }
++}
++
++static id pt_bestHighRefreshNSScreen(NSInteger *outMaxFPS) {
++    Class nsScreenCls = NSClassFromString(@"NSScreen");
++    SEL screensSel = NSSelectorFromString(@"screens");
++    if (!nsScreenCls || ![nsScreenCls respondsToSelector:screensSel]) {
++        if (outMaxFPS) *outMaxFPS = 0;
++        return nil;
++    }
++
++    NSArray *screens = ((NSArray *(*)(id, SEL))objc_msgSend)(nsScreenCls, screensSel);
++    if (!screens || screens.count == 0) {
++        if (outMaxFPS) *outMaxFPS = 0;
++        return nil;
++    }
++
++    SEL maxFpsSel = NSSelectorFromString(@"maximumFramesPerSecond");
++    SEL nameSel = NSSelectorFromString(@"localizedName");
++
++    static dispatch_once_t logScreensOnce;
++    __block BOOL shouldLog = NO;
++    dispatch_once(&logScreensOnce, ^{
++        shouldLog = YES;
++    });
++
++    id bestScreen = nil;
++    NSInteger bestHz = 0;
++    NSMutableArray<NSString *> *summary = shouldLog ? [NSMutableArray array] : nil;
++
++    for (id s in screens) {
++        NSInteger maxFPS = [s respondsToSelector:maxFpsSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(s, maxFpsSel) : 0;
++        if (maxFPS > bestHz) {
++            bestHz = maxFPS;
++            bestScreen = s;
++        }
++        if (shouldLog) {
++            NSString *sname = [s respondsToSelector:nameSel] ? ((NSString *(*)(id, SEL))objc_msgSend)(s, nameSel) : @"?";
++            [summary addObject:[NSString stringWithFormat:@"name=%@ maxFPS=%ld", sname, (long)maxFPS]];
++        }
++    }
++
++    if (shouldLog) {
++        pt_fpsDiagLog([NSString stringWithFormat:@"NSScreens: [%@]", [summary componentsJoinedByString:@"; "]]);
++    }
++
++    if (bestHz >= 100 && bestScreen != nil) {
++        if (outMaxFPS) *outMaxFPS = bestHz;
++        return bestScreen;
++    }
++    if (outMaxFPS) *outMaxFPS = 0;
++    return nil;
++}
++
++static void pt_swizzleClassMethod(Class targetCls, SEL origSel, SEL newSel) {
++    if (!targetCls) return;
++    Class metaCls = object_getClass((id)targetCls);
++    if (!metaCls) return;
++    Method origM = class_getInstanceMethod(metaCls, origSel);
++    Method newM = class_getInstanceMethod(metaCls, newSel);
++    if (!origM || !newM) return;
++
++    if (class_addMethod(metaCls, origSel, method_getImplementation(newM), method_getTypeEncoding(newM))) {
++        class_replaceMethod(metaCls, newSel, method_getImplementation(origM), method_getTypeEncoding(origM));
++    } else {
++        class_replaceMethod(metaCls,
++                            newSel,
++                            class_replaceMethod(metaCls, origSel, method_getImplementation(newM), method_getTypeEncoding(newM)),
++                            method_getTypeEncoding(origM));
++    }
++}
++
++static void pt_swizzleInstanceMethodSafe(Class targetCls, SEL origSel, SEL newSel) {
++    if (!targetCls) return;
++    if (!class_getInstanceMethod(targetCls, origSel) || !class_getInstanceMethod(targetCls, newSel)) return;
++    [targetCls swizzleInstanceMethod:origSel withMethod:newSel];
++}
++
++static void pt_nsdl_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps) {
++    static NSInteger logCount = 0;
++    if (logCount < 20) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"NSDL.setPreferredFramesPerSecond: %ld", (long)fps]);
++    }
++    CAFrameRateRange range = (fps <= 0)
++        ? CAFrameRateRangeDefault
++        : CAFrameRateRangeMake((float)fps, (float)fps, (float)fps);
++    [((CADisplayLink *)self) setPreferredFrameRateRange:range];
++}
++
++static NSInteger pt_nsdl_preferredFramesPerSecond(id self, SEL _cmd) {
++    CAFrameRateRange range = [((CADisplayLink *)self) preferredFrameRateRange];
++    float target = range.preferred > 0 ? range.preferred : range.maximum;
++    return target > 0 ? (NSInteger)llroundf(target) : 0;
++}
++
++static void pt_nsdl_setFrameInterval(id self, SEL _cmd, NSInteger interval) {
++    float f = 120.0f / (float)(interval > 0 ? interval : 1);
++    static NSInteger logCount = 0;
++    if (logCount < 20) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"NSDL.setFrameInterval: %ld -> %.1f", (long)interval, f]);
++    }
++    [((CADisplayLink *)self) setPreferredFrameRateRange:CAFrameRateRangeMake(f, f, f)];
++}
++
++static NSInteger pt_nsdl_frameInterval(id self, SEL _cmd) {
++    CAFrameRateRange range = [((CADisplayLink *)self) preferredFrameRateRange];
++    float pref = range.preferred > 0 ? range.preferred : 120.0f;
++    NSInteger interval = (NSInteger)llroundf(120.0f / pref);
++    return interval > 1 ? interval : 1;
++}
++
++static void pt_patchNSDisplayLinkClass(Class nsdlCls) {
++    if (!nsdlCls) return;
++    static dispatch_once_t patchOnce;
++    dispatch_once(&patchOnce, ^{
++        class_replaceMethod(nsdlCls, @selector(setPreferredFramesPerSecond:), (IMP)pt_nsdl_setPreferredFramesPerSecond, "v@:q");
++        class_replaceMethod(nsdlCls, @selector(preferredFramesPerSecond), (IMP)pt_nsdl_preferredFramesPerSecond, "q@:");
++        class_replaceMethod(nsdlCls, NSSelectorFromString(@"setFrameInterval:"), (IMP)pt_nsdl_setFrameInterval, "v@:q");
++        class_replaceMethod(nsdlCls, NSSelectorFromString(@"frameInterval"), (IMP)pt_nsdl_frameInterval, "q@:");
++        pt_swizzleInstanceMethodSafe(nsdlCls, @selector(setPreferredFrameRateRange:), NSSelectorFromString(@"hook_NSDL_setPreferredFrameRateRange:"));
++        pt_fpsDiagLog([NSString stringWithFormat:@"Patched _NSDisplayLink class=%@", NSStringFromClass(nsdlCls)]);
++    });
++}
+ 
+ __attribute__((visibility("hidden")))
+ @interface PTSwizzleLoader : NSObject
+@@ -217,6 +380,73 @@ - (id) initWithRootMenuHook:(id)rootMenu {
+     return self;
+ }
+ 
++- (NSInteger)hook_UIScreen_maximumFramesPerSecond {
++    NSInteger orig = [self hook_UIScreen_maximumFramesPerSecond];
++    NSInteger bestHz = 0;
++    pt_bestHighRefreshNSScreen(&bestHz);
++    NSInteger result = bestHz > orig ? bestHz : orig;
++
++    static NSInteger logCount = 0;
++    if (logCount < 8) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"UIScreen.maximumFramesPerSecond orig=%ld bestHz=%ld -> %ld", (long)orig, (long)bestHz, (long)result]);
++    }
++    return result;
++}
++
+++ (CADisplayLink *)hook_CADisplayLink_displayLinkWithTarget:(id)target selector:(SEL)sel {
++    NSString *targetClassName = target ? NSStringFromClass([target class]) : @"";
++    BOOL isAppleInternal = ([targetClassName hasPrefix:@"_UI"] ||
++                            [targetClassName hasPrefix:@"UI"] ||
++                            [targetClassName hasPrefix:@"_NS"] ||
++                            [targetClassName hasPrefix:@"NS"] ||
++                            [targetClassName hasPrefix:@"CA"]);
++    if (!isAppleInternal) {
++        NSInteger bestHz = 0;
++        id bestScreen = pt_bestHighRefreshNSScreen(&bestHz);
++        SEL dlSel = NSSelectorFromString(@"displayLinkWithTarget:selector:");
++        if (bestScreen != nil && [bestScreen respondsToSelector:dlSel]) {
++            CADisplayLink *dl = ((CADisplayLink *(*)(id, SEL, id, SEL))objc_msgSend)(bestScreen, dlSel, target, sel);
++            if (dl != nil) {
++                pt_patchNSDisplayLinkClass([dl class]);
++                pt_fpsDiagLog([NSString stringWithFormat:@"CADisplayLink.displayLinkWithTarget(%@.%@) -> %@ (%ldHz)",
++                               targetClassName, NSStringFromSelector(sel), NSStringFromClass([dl class]), (long)bestHz]);
++                return dl;
++            }
++        }
++    }
++    pt_fpsDiagLog([NSString stringWithFormat:@"CADisplayLink.displayLinkWithTarget(%@.%@) -> fallback default",
++                   targetClassName, NSStringFromSelector(sel)]);
++    return [self hook_CADisplayLink_displayLinkWithTarget:target selector:sel];
++}
++
++- (void)hook_CADisplayLink_setPreferredFramesPerSecond:(NSInteger)fps {
++    static NSInteger logCount = 0;
++    if (logCount < 20) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"CADisplayLink.setPreferredFramesPerSecond: %ld", (long)fps]);
++    }
++    [self hook_CADisplayLink_setPreferredFramesPerSecond:fps];
++}
++
++- (void)hook_CADisplayLink_setPreferredFrameRateRange:(CAFrameRateRange)range {
++    static NSInteger logCount = 0;
++    if (logCount < 20) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"CADisplayLink.setPreferredFrameRateRange: min=%.1f max=%.1f pref=%.1f", range.minimum, range.maximum, range.preferred]);
++    }
++    [self hook_CADisplayLink_setPreferredFrameRateRange:range];
++}
++
++- (void)hook_NSDL_setPreferredFrameRateRange:(CAFrameRateRange)range {
++    static NSInteger logCount = 0;
++    if (logCount < 20) {
++        logCount++;
++        pt_fpsDiagLog([NSString stringWithFormat:@"NSDL.setPreferredFrameRateRange: min=%.1f max=%.1f pref=%.1f", range.minimum, range.maximum, range.preferred]);
++    }
++    [self hook_NSDL_setPreferredFrameRateRange:range];
++}
++
+ @end
+ 
+ /*
+@@ -353,6 +583,11 @@ + (void)load {
+         [objc_getClass("GCMouse") swizzleClassMethod:@selector(current) withMethod:@selector(hook_GCMouse_current)];
+         [objc_getClass("GCMouse") swizzleClassMethod:@selector(mice) withMethod:@selector(hook_GCMouse_mice)];
+     }
++
++    pt_swizzleInstanceMethodSafe(objc_getClass("UIScreen"), @selector(maximumFramesPerSecond), @selector(hook_UIScreen_maximumFramesPerSecond));
++    pt_swizzleClassMethod(objc_getClass("CADisplayLink"), @selector(displayLinkWithTarget:selector:), @selector(hook_CADisplayLink_displayLinkWithTarget:selector:));
++    pt_swizzleInstanceMethodSafe(objc_getClass("CADisplayLink"), @selector(setPreferredFramesPerSecond:), @selector(hook_CADisplayLink_setPreferredFramesPerSecond:));
++    pt_swizzleInstanceMethodSafe(objc_getClass("CADisplayLink"), @selector(setPreferredFrameRateRange:), @selector(hook_CADisplayLink_setPreferredFrameRateRange:));
+ }
+ 
+ @end
+diff --git a/PlayTools/Controls/PlayInput.swift b/PlayTools/Controls/PlayInput.swift
+index 6aa3cc0..5728d13 100644
+--- a/PlayTools/Controls/PlayInput.swift
++++ b/PlayTools/Controls/PlayInput.swift
+@@ -20,6 +20,8 @@ class PlayInput {
+         let displaylink = CADisplayLink(target: self, selector: #selector(drainMainDispatchQueue))
+         displaylink.add(to: .main, forMode: .common)
+ 
++        RemoteTouchBridge.shared.start()
++
+         if PlaySettings.shared.disableBuiltinMouse {
+             simulateGCMouseDisconnect()
+         }
+diff --git a/PlayTools/DiscordActivity/DiscordIPC.swift b/PlayTools/DiscordActivity/DiscordIPC.swift
+index f832034..dccb423 100644
+--- a/PlayTools/DiscordActivity/DiscordIPC.swift
++++ b/PlayTools/DiscordActivity/DiscordIPC.swift
+@@ -2,148 +2,11 @@
+ //  DiscordIPC.swift
+ //  PlayTools
+ //
+-//  Created by 이승윤 on 2022/07/15.
+-//
+ 
+ import Foundation
+-import SwordRPC
+ 
+ class DiscordIPC {
+     public static let shared = DiscordIPC()
+ 
+-    func initialize() {
+-        if PlaySettings.shared.discordActivity.enable {
+-            let ipc: SwordRPC
+-            let custom = PlaySettings.shared.discordActivity
+-
+-            if custom.applicationID.isEmpty {
+-                ipc = SwordRPC(appId: "996108521680678993")
+-            } else {
+-                ipc = SwordRPC(appId: custom.applicationID)
+-            }
+-
+-            Task(priority: .background) {
+-                let activity = await createActivity(from: custom)
+-                ipc.connect()
+-                ipc.setPresence(activity)
+-            }
+-        }
+-    }
+-
+-    func createActivity(from custom: DiscordActivity) async -> RichPresence {
+-        var activity = RichPresence()
+-
+-        if custom.details.isEmpty {
+-            let name = Bundle.main.infoDictionary?["CFBundleName"] as? String ?? ""
+-            let displayName = Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String ?? name
+-            activity.details = "Playing \(displayName)"
+-        } else {
+-            if custom.details.count == 1 { custom.details += " " }
+-            activity.details = custom.details
+-        }
+-
+-        let poweredStr = "Powered by PlayCover"
+-        if custom.state.isEmpty {
+-            activity.state = poweredStr
+-        } else {
+-            if custom.state.count == 1 { custom.state += " " }
+-            activity.state = custom.state
+-            activity.assets.smallText = poweredStr
+-            activity.assets.largeText = poweredStr
+-        }
+-
+-        let logo = "https://raw.githubusercontent.com/PlayCover/PlaySite/master/src/assets/square-logo.png"
+-        if custom.image.isEmpty {
+-            let bundleID = Bundle.main.infoDictionary?["CFBundleIdentifier"] as? String ?? ""
+-            if let appImage = await loadImage(bundleID: bundleID) {
+-                activity.assets.largeImage = appImage
+-                activity.assets.largeText = nil
+-                activity.assets.smallImage = logo
+-            } else {
+-                activity.assets.largeImage = logo
+-            }
+-        } else {
+-            activity.assets.largeImage = custom.image
+-            activity.assets.largeText = nil
+-            activity.assets.smallImage = logo
+-        }
+-
+-        activity.timestamps.start = Date()
+-
+-        activity.buttons = [
+-            RichPresence.Button(label: "Download PlayCover",
+-                                url: "https://github.com/PlayCover/PlayCover/releases")
+-        ]
+-
+-        return activity
+-    }
+-
+-    func loadImage(bundleID: String) async -> String? {
+-        let lookup = "http://itunes.apple.com/lookup?bundleId=\(bundleID)"
+-        guard let url = URL(string: lookup) else { return nil }
+-
+-        do {
+-            let (data, _) = try await URLSession.shared.data(for: URLRequest(url: url))
+-            let decoder = JSONDecoder()
+-            let jsonResult: ITunesResponse = try decoder.decode(ITunesResponse.self, from: data)
+-            if jsonResult.resultCount > 0 {
+-                return jsonResult.results[0].artworkUrl512
+-            } else {
+-                return nil
+-            }
+-        } catch {
+-            return nil
+-        }
+-    }
+-}
+-
+-struct ITunesResult: Decodable {
+-    var isGameCenterEnabled: Bool
+-    var supportedDevices: [String]
+-    var features: [String]
+-    var advisories: [String]
+-    var screenshotUrls: [String]
+-    var ipadScreenshotUrls: [String]
+-    var appletvScreenshotUrls: [String]
+-    var artworkUrl60: String
+-    var artworkUrl512: String
+-    var artworkUrl100: String
+-    var artistViewUrl: String
+-    var kind: String
+-    var isVppDeviceBasedLicensingEnabled: Bool
+-    var currentVersionReleaseDate: String
+-    var releaseNotes: String
+-    var description: String
+-    var trackId: Int
+-    var trackName: String
+-    var bundleId: String
+-    var sellerName: String
+-    var genreIds: [String]
+-    var primaryGenreName: String
+-    var primaryGenreId: Int
+-    var currency: String
+-    var formattedPrice: String
+-    var contentAdvisoryRating: String
+-    var averageUserRatingForCurrentVersion: Float
+-    var userRatingCountForCurrentVersion: Int
+-    var trackViewUrl: String
+-    var trackContentRating: String
+-    var averageUserRating: Float
+-    var minimumOsVersion: String
+-    var trackCensoredName: String
+-    var languageCodesISO2A: [String]
+-    var fileSizeBytes: String
+-    var releaseDate: String
+-    var artistId: Int
+-    var artistName: String
+-    var genres: [String]
+-    var price: Float
+-    var version: String
+-    var wrapperType: String
+-    var userRatingCount: Int
+-}
+-
+-struct ITunesResponse: Decodable {
+-    var resultCount: Int
+-    var results: [ITunesResult]
++    func initialize() {}
+ }
+diff --git a/PlayTools/PlayCover.swift b/PlayTools/PlayCover.swift
+index 2040dab..5d1700b 100644
+--- a/PlayTools/PlayCover.swift
++++ b/PlayTools/PlayCover.swift
+@@ -91,6 +91,7 @@ public class PlayCover: NSObject {
+                 // swiftlint:disable:previous line_length
+ //                NotificationCenter.default.post(name: UIApplication.willTerminateNotification,
+ //                                                object: UIApplication.shared)
++                RemoteTouchBridge.shared.stop()
+                 DispatchQueue.main.async(execute: AKInterface.shared!.terminateApplication)
+ 
+                 // Step 3.5: End BGTask
+diff --git a/PlayTools/Utils/RemoteTouchBridge.swift b/PlayTools/Utils/RemoteTouchBridge.swift
+new file mode 100644
+index 0000000..d0799a5
+--- /dev/null
++++ b/PlayTools/Utils/RemoteTouchBridge.swift
+@@ -0,0 +1,325 @@
++//
++//  RemoteTouchBridge.swift
++//  PlayTools
++//
++
++import Darwin
++import Foundation
++import QuartzCore
++import UIKit
++
++final class RemoteTouchBridge {
++    static let shared = RemoteTouchBridge()
++
++    private static let packetMagic: UInt32 = 0x5054_5443 // 'PTTC'
++    private static let packetSize = 32
++    private static let maxActiveTouches = 16
++
++    private enum EventType: UInt8 {
++        case down = 0x01
++        case up = 0x02
++        case move = 0x03
++        case cancel = 0x04
++        case cancelAll = 0x05
++    }
++
++    private struct TouchPacket {
++        let eventType: EventType
++        let pointerId: UInt32
++        let x: Float
++        let y: Float
++        let pressure: Float
++        let majorRadius: Float
++        let seq: UInt32
++    }
++
++    private struct ActiveTouch {
++        var fakeId: Int
++        var lastPoint: CGPoint
++        var beganTime: CFTimeInterval
++    }
++
++    private let ioQueue = DispatchQueue(label: "playcover.remotetouch.io", qos: .userInteractive)
++    private var socketFD: Int32 = -1
++    private var readSource: DispatchSourceRead?
++    private var activeTouches: [UInt32: ActiveTouch] = [:]
++    private var loggedFirstPacket = false
++    private var started = false
++
++    private let socketPath: String = {
++        "/Users/\(NSUserName())/Library/Containers/io.playcover.PlayCover/touch_bridge.sock"
++    }()
++
++    private init() {}
++
++    func start() {
++        if started { return }
++        started = true
++
++        unlink(socketPath)
++
++        let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
++        guard fd >= 0 else {
++            NSLog("[RemoteTouchBridge] socket() failed: %d (%s)", errno, strerror(errno))
++            return
++        }
++
++        let flags = fcntl(fd, F_GETFL, 0)
++        if flags >= 0 {
++            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
++        }
++
++        var rcvBuf: Int32 = 65536
++        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
++
++        var addr = sockaddr_un()
++        addr.sun_family = sa_family_t(AF_UNIX)
++        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
++        let pathBytes = Array(socketPath.utf8CString)
++        guard pathBytes.count <= maxPathLen else {
++            NSLog("[RemoteTouchBridge] socketPath too long: %zu", pathBytes.count)
++            close(fd)
++            return
++        }
++
++        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
++            rawBuf.initializeMemory(as: CChar.self, repeating: 0)
++            for (idx, byte) in pathBytes.enumerated() {
++                rawBuf.storeBytes(of: byte, toByteOffset: idx, as: CChar.self)
++            }
++        }
++        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
++
++        let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
++            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
++                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
++            }
++        }
++
++        guard bindResult == 0 else {
++            NSLog("[RemoteTouchBridge] bind(%s) failed: %d (%s)", socketPath, errno, strerror(errno))
++            close(fd)
++            return
++        }
++
++        chmod(socketPath, 0o600)
++        socketFD = fd
++
++        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
++        source.setEventHandler { [weak self] in
++            self?.drainSocket()
++        }
++        source.setCancelHandler { [weak self] in
++            guard let self = self else { return }
++            if self.socketFD >= 0 {
++                close(self.socketFD)
++                self.socketFD = -1
++            }
++        }
++        readSource = source
++        source.resume()
++
++        NSLog("[RemoteTouchBridge] Listening on %s", socketPath)
++    }
++
++    func stop() {
++        ioQueue.sync {
++            readSource?.cancel()
++            readSource = nil
++            unlink(socketPath)
++        }
++        if Thread.isMainThread {
++            cancelAllTouches()
++        } else {
++            DispatchQueue.main.sync {
++                self.cancelAllTouches()
++            }
++        }
++    }
++
++    private func drainSocket() {
++        guard socketFD >= 0 else { return }
++        var batch: [TouchPacket] = []
++        var buffer = [UInt8](repeating: 0, count: Self.packetSize)
++
++        while true {
++            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> ssize_t in
++                guard let base = rawBuf.baseAddress else { return -1 }
++                return recv(socketFD, base, Self.packetSize, 0)
++            }
++
++            if bytesRead < 0 {
++                if errno == EAGAIN || errno == EWOULDBLOCK {
++                    break
++                }
++                if errno == EINTR {
++                    continue
++                }
++                NSLog("[RemoteTouchBridge] recv() error: %d (%s)", errno, strerror(errno))
++                break
++            }
++
++            guard bytesRead == Self.packetSize else { continue }
++            if let pkt = parsePacket(buffer) {
++                batch.append(pkt)
++            }
++        }
++
++        if !batch.isEmpty {
++            DispatchQueue.main.async { [weak self] in
++                self?.processBatch(batch)
++            }
++        }
++    }
++
++    private func parsePacket(_ buf: [UInt8]) -> TouchPacket? {
++        return buf.withUnsafeBytes { raw -> TouchPacket? in
++            let magic = raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
++            guard magic == Self.packetMagic else { return nil }
++            let rawType = raw.loadUnaligned(fromByteOffset: 4, as: UInt8.self)
++            guard let eventType = EventType(rawValue: rawType) else { return nil }
++            let pointerId = raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
++            let x = raw.loadUnaligned(fromByteOffset: 12, as: Float.self)
++            let y = raw.loadUnaligned(fromByteOffset: 16, as: Float.self)
++            let pressure = raw.loadUnaligned(fromByteOffset: 20, as: Float.self)
++            let majorRadius = raw.loadUnaligned(fromByteOffset: 24, as: Float.self)
++            let seq = raw.loadUnaligned(fromByteOffset: 28, as: UInt32.self)
++            return TouchPacket(
++                eventType: eventType,
++                pointerId: pointerId,
++                x: x,
++                y: y,
++                pressure: pressure,
++                majorRadius: majorRadius,
++                seq: seq
++            )
++        }
++    }
++
++    private func targetWindow() -> UIWindow? {
++        let windows = UIApplication.shared.connectedScenes
++            .compactMap { $0 as? UIWindowScene }
++            .flatMap { $0.windows }
++        if let key = windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
++            return key
++        }
++        return windows.first(where: { !$0.isHidden && $0.windowLevel == .normal })
++            ?? windows.first(where: { !$0.isHidden })
++            ?? windows.first
++    }
++
++    private func mapPoint(x: Float, y: Float, in window: UIWindow) -> CGPoint {
++        let nx = x.isFinite ? min(max(Double(x), 0.0), 1.0) : 0.5
++        let ny = y.isFinite ? min(max(Double(y), 0.0), 1.0) : 0.5
++        let bounds = window.bounds
++        return CGPoint(
++            x: bounds.origin.x + CGFloat(nx) * bounds.width,
++            y: bounds.origin.y + CGFloat(ny) * bounds.height
++        )
++    }
++
++    private func processBatch(_ batch: [TouchPacket]) {
++        guard let window = targetWindow() else { return }
++
++        if !loggedFirstPacket, let first = batch.first {
++            loggedFirstPacket = true
++            let pt = mapPoint(x: first.x, y: first.y, in: window)
++            NSLog(
++                "[RemoteTouchBridge] First packet type=%u id=%u norm=(%.3f, %.3f) -> pt=(%.1f, %.1f) bounds=(%.1f x %.1f)",
++                first.eventType.rawValue,
++                first.pointerId,
++                first.x,
++                first.y,
++                pt.x,
++                pt.y,
++                window.bounds.width,
++                window.bounds.height
++            )
++        }
++
++        for pkt in batch {
++            switch pkt.eventType {
++            case .cancelAll:
++                cancelAllTouches(in: window)
++            case .down:
++                let pt = mapPoint(x: pkt.x, y: pkt.y, in: window)
++                beginTouch(pointerId: pkt.pointerId, at: pt, in: window)
++            case .move:
++                let pt = mapPoint(x: pkt.x, y: pkt.y, in: window)
++                moveTouch(pointerId: pkt.pointerId, at: pt, in: window)
++            case .up:
++                let pt = mapPoint(x: pkt.x, y: pkt.y, in: window)
++                endTouch(pointerId: pkt.pointerId, at: pt, phase: .ended, in: window)
++            case .cancel:
++                let pt = mapPoint(x: pkt.x, y: pkt.y, in: window)
++                endTouch(pointerId: pkt.pointerId, at: pt, phase: .cancelled, in: window)
++            }
++        }
++    }
++
++    private func beginTouch(pointerId: UInt32, at pt: CGPoint, in window: UIWindow) {
++        if let existing = activeTouches.removeValue(forKey: pointerId) {
++            releaseFakeId(existing.fakeId, beganTime: existing.beganTime, at: existing.lastPoint, phase: .ended, in: window)
++        }
++
++        guard activeTouches.count < Self.maxActiveTouches else { return }
++
++        let hitView = window.hitTest(pt, with: nil)
++        let fakeId = PTFakeMetaTouch.fakeTouchId(-1, at: pt, with: .began, in: window, on: hitView)
++        if fakeId >= 0 {
++            activeTouches[pointerId] = ActiveTouch(
++                fakeId: fakeId,
++                lastPoint: pt,
++                beganTime: CACurrentMediaTime()
++            )
++        }
++    }
++
++    private func moveTouch(pointerId: UInt32, at pt: CGPoint, in window: UIWindow) {
++        guard var existing = activeTouches[pointerId] else {
++            beginTouch(pointerId: pointerId, at: pt, in: window)
++            return
++        }
++        let returnedId = PTFakeMetaTouch.fakeTouchId(existing.fakeId, at: pt, with: .moved, in: window, on: nil)
++        if returnedId < 0 {
++            activeTouches.removeValue(forKey: pointerId)
++        } else {
++            existing.lastPoint = pt
++            activeTouches[pointerId] = existing
++        }
++    }
++
++    private func endTouch(pointerId: UInt32, at pt: CGPoint, phase: UITouch.Phase, in window: UIWindow) {
++        guard let existing = activeTouches.removeValue(forKey: pointerId) else { return }
++        releaseFakeId(existing.fakeId, beganTime: existing.beganTime, at: pt, phase: phase, in: window)
++    }
++
++    private func cancelAllTouches(in window: UIWindow? = nil) {
++        let win = window ?? targetWindow()
++        let entries = Array(activeTouches.values)
++        activeTouches.removeAll()
++        guard let win = win else { return }
++        for entry in entries {
++            releaseFakeId(entry.fakeId, beganTime: entry.beganTime, at: entry.lastPoint, phase: .cancelled, in: win)
++        }
++    }
++
++    private func releaseFakeId(
++        _ fakeId: Int,
++        beganTime: CFTimeInterval,
++        at pt: CGPoint,
++        phase: UITouch.Phase,
++        in window: UIWindow
++    ) {
++        let elapsed = CACurrentMediaTime() - beganTime
++        if elapsed < 0.002 {
++            // Ensure UITouchPhaseBegan flushes through CFRunLoop before transitioning to ended/cancelled.
++            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
++                guard let win = self?.targetWindow() ?? (window as UIWindow?) else { return }
++                _ = PTFakeMetaTouch.fakeTouchId(fakeId, at: pt, with: phase, in: win, on: nil)
++            }
++        } else {
++            _ = PTFakeMetaTouch.fakeTouchId(fakeId, at: pt, with: phase, in: window, on: nil)
++        }
++    }
++}

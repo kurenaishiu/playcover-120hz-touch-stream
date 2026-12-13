@@ -1,0 +1,27 @@
+diff --git a/DeskPad/Frontend/Screen/ScreenViewController.swift b/DeskPad/Frontend/Screen/ScreenViewController.swift
+index b141e49..bb76916 100644
+--- a/DeskPad/Frontend/Screen/ScreenViewController.swift
++++ b/DeskPad/Frontend/Screen/ScreenViewController.swift
+@@ -38,6 +38,11 @@ class ScreenViewController: SubscriberViewController<ScreenViewData>, NSWindowDe
+         let settings = CGVirtualDisplaySettings()
+         settings.hiDPI = 1
+         settings.modes = [
++            // iPad Pro M2 11" (native 2388x1668 / HiDPI 1194x834)
++            CGVirtualDisplayMode(width: 2388, height: 1668, refreshRate: 120),
++            CGVirtualDisplayMode(width: 2388, height: 1668, refreshRate: 60),
++            CGVirtualDisplayMode(width: 1194, height: 834, refreshRate: 120),
++            CGVirtualDisplayMode(width: 1194, height: 834, refreshRate: 60),
+             // 32:9
+             CGVirtualDisplayMode(width: 5120, height: 1440, refreshRate: 60),
+             // 21:9 (239:100, 12:5)
+@@ -65,8 +70,8 @@ class ScreenViewController: SubscriberViewController<ScreenViewData>, NSWindowDe
+         if viewData.isWindowHighlighted != isWindowHighlighted {
+             isWindowHighlighted = viewData.isWindowHighlighted
+             view.window?.backgroundColor = isWindowHighlighted
+-                ? NSColor(named: "TitleBarActive")
+-                : NSColor(named: "TitleBarInactive")
++                ? NSColor.selectedContentBackgroundColor
++                : NSColor.windowBackgroundColor
+             if isWindowHighlighted {
+                 view.window?.orderFrontRegardless()
+             }

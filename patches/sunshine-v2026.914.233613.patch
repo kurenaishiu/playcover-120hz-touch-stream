@@ -1,0 +1,1845 @@
+diff --git a/cmake/compile_definitions/common.cmake b/cmake/compile_definitions/common.cmake
+index 94fbb14..80916cd 100644
+--- a/cmake/compile_definitions/common.cmake
++++ b/cmake/compile_definitions/common.cmake
+@@ -218,6 +218,7 @@ include_directories(
+         ${FFMPEG_INCLUDE_DIRS}
+         ${Boost_INCLUDE_DIRS}  # has to be the last, or we get runtime error on macOS ffmpeg encoder
+ )
++include_directories(BEFORE SYSTEM ${FFMPEG_INCLUDE_DIRS})
+ 
+ if(NOT APPLE)
+     include_directories(BEFORE SYSTEM "${NV_CODEC_HEADERS_13_1_INCLUDE_DIR}")
+diff --git a/cmake/compile_definitions/macos.cmake b/cmake/compile_definitions/macos.cmake
+index acf336c..256d393 100644
+--- a/cmake/compile_definitions/macos.cmake
++++ b/cmake/compile_definitions/macos.cmake
+@@ -36,6 +36,7 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
+         ${CORE_VIDEO_LIBRARY}
+         ${FOUNDATION_LIBRARY}
+         ${IOKIT_LIBRARY}
++        ${SCREEN_CAPTURE_KIT_LIBRARY}
+         ${VIDEO_TOOLBOX_LIBRARY})
+ 
+ set(APPLE_PLIST_TEMPLATE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/build/Info.plist.in")
+@@ -56,6 +57,8 @@ set(PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/src/platform/macos/misc.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/macos/nv12_zero_device.cpp"
+         "${CMAKE_SOURCE_DIR}/src/platform/macos/nv12_zero_device.h"
++        "${CMAKE_SOURCE_DIR}/src/platform/macos/vt_direct_encoder.cpp"
++        "${CMAKE_SOURCE_DIR}/src/platform/macos/vt_direct_encoder.h"
+         "${CMAKE_SOURCE_DIR}/src/platform/macos/publish.cpp"
+         "${CMAKE_SOURCE_DIR}/third-party/TPCircularBuffer/TPCircularBuffer.c"
+         "${CMAKE_SOURCE_DIR}/third-party/TPCircularBuffer/TPCircularBuffer.h"
+diff --git a/cmake/dependencies/Boost_Sunshine.cmake b/cmake/dependencies/Boost_Sunshine.cmake
+index f0ff9a7..5297381 100644
+--- a/cmake/dependencies/Boost_Sunshine.cmake
++++ b/cmake/dependencies/Boost_Sunshine.cmake
+@@ -33,7 +33,7 @@ endif()
+ if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
+     cmake_policy(SET CMP0167 NEW)  # Get BoostConfig.cmake from upstream
+ endif()
+-find_package(Boost CONFIG ${BOOST_VERSION} EXACT COMPONENTS ${BOOST_COMPONENTS})
++find_package(Boost CONFIG ${BOOST_VERSION} COMPONENTS ${BOOST_COMPONENTS})
+ if(NOT Boost_FOUND)
+     message(STATUS "Boost v${BOOST_VERSION} package not found in the system. Falling back to FetchContent.")
+     include(FetchContent)
+diff --git a/cmake/dependencies/macos.cmake b/cmake/dependencies/macos.cmake
+index 4a027ef..2d46fb2 100644
+--- a/cmake/dependencies/macos.cmake
++++ b/cmake/dependencies/macos.cmake
+@@ -10,6 +10,7 @@ FIND_LIBRARY(CORE_MEDIA_LIBRARY CoreMedia)
+ FIND_LIBRARY(CORE_VIDEO_LIBRARY CoreVideo)
+ FIND_LIBRARY(FOUNDATION_LIBRARY Foundation)
+ FIND_LIBRARY(IOKIT_LIBRARY IOKit)
++FIND_LIBRARY(SCREEN_CAPTURE_KIT_LIBRARY ScreenCaptureKit)
+ FIND_LIBRARY(VIDEO_TOOLBOX_LIBRARY VideoToolbox)
+ 
+ if(SUNSHINE_ENABLE_TRAY)
+diff --git a/src/input.cpp b/src/input.cpp
+index a12514d..68484f9 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -24,6 +24,16 @@ extern "C" {
+ #include <thread>
+ #include <unordered_map>
+ 
++#ifdef __APPLE__
++#include <atomic>
++#include <cerrno>
++#include <cstdlib>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#endif
++
+ // lib includes
+ #include <boost/endian/buffers.hpp>
+ 
+@@ -46,6 +56,146 @@ using namespace std::literals;
+ 
+ namespace input {
+ 
++#ifdef __APPLE__
++  namespace {
++    struct __attribute__((packed)) PlayToolsTouchPacket {
++      std::uint32_t magic;
++      std::uint8_t event_type;
++      std::uint8_t flags;
++      std::uint16_t reserved;
++      std::uint32_t pointer_id;
++      float x;
++      float y;
++      float pressure;
++      float major_rad;
++      std::uint32_t seq;
++    };
++    static_assert(sizeof(PlayToolsTouchPacket) == 32, "PlayToolsTouchPacket must be 32 bytes");
++
++    constexpr std::uint32_t PLAYTOOLS_TOUCH_MAGIC = 0x50545443U;  // 'PTTC'
++    constexpr std::uint8_t PLAYTOOLS_EVENT_DOWN = 0x01;
++    constexpr std::uint8_t PLAYTOOLS_EVENT_UP = 0x02;
++    constexpr std::uint8_t PLAYTOOLS_EVENT_MOVE = 0x03;
++    constexpr std::uint8_t PLAYTOOLS_EVENT_CANCEL = 0x04;
++    constexpr std::uint8_t PLAYTOOLS_EVENT_CANCEL_ALL = 0x05;
++
++    std::string playtools_socket_path() {
++      const char *home = std::getenv("HOME");
++      if (home && home[0] != '\0') {
++        return std::string(home) + "/Library/Containers/io.playcover.PlayCover/touch_bridge.sock";
++      }
++      return {};
++    }
++
++    bool playtools_send_packet(
++      std::uint8_t event_type,
++      std::uint32_t pointer_id,
++      float x,
++      float y,
++      float pressure,
++      float major_rad
++    ) {
++      static std::mutex sock_mutex;
++      static int sock_fd = -1;
++      static sockaddr_un addr {};
++      static bool addr_init = false;
++      static std::atomic<std::uint32_t> seq_counter {0};
++
++      std::lock_guard<std::mutex> lock(sock_mutex);
++      if (!addr_init) {
++        const auto path = playtools_socket_path();
++        if (path.empty() || path.size() >= sizeof(addr.sun_path)) {
++          return false;
++        }
++        std::memset(&addr, 0, sizeof(addr));
++        addr.sun_family = AF_UNIX;
++        std::memcpy(addr.sun_path, path.c_str(), path.size());
++        addr.sun_len = static_cast<std::uint8_t>(sizeof(addr));
++        addr_init = true;
++      }
++
++      if (sock_fd < 0) {
++        sock_fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
++        if (sock_fd < 0) {
++          return false;
++        }
++        const int flags = ::fcntl(sock_fd, F_GETFL, 0);
++        if (flags >= 0) {
++          static_cast<void>(::fcntl(sock_fd, F_SETFL, flags | O_NONBLOCK));
++        }
++      }
++
++      const PlayToolsTouchPacket pkt {
++        PLAYTOOLS_TOUCH_MAGIC,
++        event_type,
++        0,
++        0,
++        pointer_id,
++        x,
++        y,
++        pressure,
++        major_rad,
++        seq_counter.fetch_add(1, std::memory_order_relaxed) + 1,
++      };
++
++      auto sent = ::sendto(sock_fd, &pkt, sizeof(pkt), 0, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
++      if (sent < 0 && errno == EBADF) {
++        ::close(sock_fd);
++        sock_fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
++        if (sock_fd >= 0) {
++          const int flags = ::fcntl(sock_fd, F_GETFL, 0);
++          if (flags >= 0) {
++            static_cast<void>(::fcntl(sock_fd, F_SETFL, flags | O_NONBLOCK));
++          }
++          sent = ::sendto(sock_fd, &pkt, sizeof(pkt), 0, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
++        }
++      }
++
++      return sent == static_cast<ssize_t>(sizeof(pkt));
++    }
++
++    bool playtools_forward_touch(const platf::touch_input_t &touch) {
++      std::uint8_t mapped_type = 0;
++      switch (touch.eventType) {
++        case LI_TOUCH_EVENT_DOWN:
++          mapped_type = PLAYTOOLS_EVENT_DOWN;
++          break;
++        case LI_TOUCH_EVENT_UP:
++          mapped_type = PLAYTOOLS_EVENT_UP;
++          break;
++        case LI_TOUCH_EVENT_MOVE:
++          mapped_type = PLAYTOOLS_EVENT_MOVE;
++          break;
++        case LI_TOUCH_EVENT_CANCEL:
++          mapped_type = PLAYTOOLS_EVENT_CANCEL;
++          break;
++        case LI_TOUCH_EVENT_CANCEL_ALL:
++          mapped_type = PLAYTOOLS_EVENT_CANCEL_ALL;
++          break;
++        case LI_TOUCH_EVENT_HOVER:
++        case LI_TOUCH_EVENT_HOVER_LEAVE:
++        case LI_TOUCH_EVENT_BUTTON_ONLY:
++          return true;
++        default:
++          return false;
++      }
++
++      return playtools_send_packet(
++        mapped_type,
++        touch.pointerId,
++        touch.x,
++        touch.y,
++        touch.pressureOrDistance,
++        touch.contactAreaMajor
++      );
++    }
++
++    void playtools_cancel_all() {
++      static_cast<void>(playtools_send_packet(PLAYTOOLS_EVENT_CANCEL_ALL, 0, 0.0f, 0.0f, 0.0f, 0.0f));
++    }
++  }  // namespace
++#endif
++
+   constexpr auto MAX_GAMEPADS = std::min((std::size_t) platf::MAX_GAMEPADS, sizeof(std::int16_t) * 8);  ///< Maximum gamepads representable by the active gamepad mask.
+ /**
+  * @def DISABLE_LEFT_BUTTON_DELAY
+@@ -1410,6 +1560,11 @@ namespace input {
+    * @param packet The touch packet.
+    */
+   void passthrough(std::shared_ptr<input_t> &input, PSS_TOUCH_PACKET packet) {
++#ifdef __APPLE__
++    if (packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
++      playtools_cancel_all();
++    }
++#endif
+     const auto pointer_data = prepare_absolute_pointer_data(input, packet);
+     if (!pointer_data) {
+       return;
+@@ -1426,6 +1581,11 @@ namespace input {
+       pointer_data->contact_area.second,
+     };
+ 
++#ifdef __APPLE__
++    if (playtools_forward_touch(touch)) {
++      return;
++    }
++#endif
+     platf::touch_update(input->client_context.get(), pointer_data->touch_port, touch);
+   }
+ 
+@@ -2200,6 +2360,9 @@ namespace input {
+    * @param input Retained stream input state to reset.
+    */
+   void reset_input_state(const std::shared_ptr<input_t> &input) {
++#ifdef __APPLE__
++    playtools_cancel_all();
++#endif
+     reset_mouse_buttons();
+     reset_keyboard_keys();
+     reset_gamepads(input);
+diff --git a/src/platform/macos/av_img_t.h b/src/platform/macos/av_img_t.h
+index 431a27d..659cb2e 100644
+--- a/src/platform/macos/av_img_t.h
++++ b/src/platform/macos/av_img_t.h
+@@ -39,32 +39,38 @@ namespace platf {
+    */
+   struct av_pixel_buf_t {
+     CVPixelBufferRef buf;  ///< Pixel buffer extracted from the sample buffer.
++    bool locked;  ///< Whether base address was locked for CPU access.
+ 
+     // Constructor
+     /**
+-     * @brief Lock the sample buffer's pixel buffer for read-only access.
++     * @brief Extract the sample buffer's pixel buffer and optionally lock it for CPU access.
+      *
+      * @param sb Sample buffer that owns the image data.
++     * @param lock_cpu True when CPU pixel pointers are needed (e.g. BGRA software path).
+      */
+-    explicit av_pixel_buf_t(CMSampleBufferRef sb):
++    explicit av_pixel_buf_t(CMSampleBufferRef sb, bool lock_cpu = true):
+         buf(
+           CMSampleBufferGetImageBuffer(sb)
+-        ) {
+-      CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
++        ),
++        locked(false) {
++      if (buf != nullptr && lock_cpu) {
++        CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
++        locked = true;
++      }
+     }
+ 
+     /**
+      * @brief Return the base address of the locked Core Video pixel buffer.
+      *
+-     * @return Pointer to the first byte of image data in the pixel buffer.
++     * @return Pointer to the first byte of image data in the pixel buffer, or nullptr if unlocked.
+      */
+     [[nodiscard]] uint8_t *data() const {
+-      return static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buf));
++      return locked ? static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buf)) : nullptr;
+     }
+ 
+     // Destructor
+     ~av_pixel_buf_t() {
+-      if (buf != nullptr) {
++      if (buf != nullptr && locked) {
+         CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+       }
+     }
+diff --git a/src/platform/macos/av_video.h b/src/platform/macos/av_video.h
+index 8832f32..14834ef 100644
+--- a/src/platform/macos/av_video.h
++++ b/src/platform/macos/av_video.h
+@@ -7,6 +7,7 @@
+ // platform includes
+ #import <AVFoundation/AVFoundation.h>
+ #import <CoreGraphics/CoreGraphics.h>
++#import <ScreenCaptureKit/ScreenCaptureKit.h>
+ 
+ /**
+  * @brief macOS capture session and video output handles.
+@@ -17,7 +18,7 @@ struct CaptureSession {
+ };
+ 
+ /**
+- * @brief AVFoundation video capture controller used by the macOS backend.
++ * @brief ScreenCaptureKit / AVFoundation video capture controller used by the macOS backend.
+  */
+ @interface AVVideo: NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+ 
+@@ -48,7 +49,7 @@ struct CaptureSession {
+ typedef bool (^FrameCallbackBlock)(CMSampleBufferRef);
+ 
+ /**
+- * @brief Capture session that owns the active AVFoundation inputs and outputs.
++ * @brief Lazy fallback capture session for AVFoundation inputs/outputs.
+  */
+ @property (nonatomic, assign) AVCaptureSession *session;
+ /**
+@@ -65,7 +66,16 @@ typedef bool (^FrameCallbackBlock)(CMSampleBufferRef);
+ @property (nonatomic, assign) NSMapTable<AVCaptureConnection *, dispatch_semaphore_t> *captureSignals;
+ 
+ /**
+- * @brief Initialize AVFoundation capture for a display and frame rate.
++ * @brief Active ScreenCaptureKit capture contexts (supports concurrent capture calls).
++ */
++@property (nonatomic, retain) NSMutableSet *sckContexts;
++/**
++ * @brief Target frame rate requested at initialization.
++ */
++@property (nonatomic, assign) int sckFrameRate;
++
++/**
++ * @brief Initialize capture for a display and frame rate.
+  *
+  * @param displayID Display ID.
+  * @param frameRate Frame rate.
+@@ -84,7 +94,7 @@ typedef bool (^FrameCallbackBlock)(CMSampleBufferRef);
+  * @brief Run the capture loop for this backend.
+  *
+  * @param frameCallback Frame callback.
+- * @return Capture status reported to the streaming pipeline.
++ * @return Capture completion semaphore, or nil on setup failure.
+  */
+ - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback;
+ 
+diff --git a/src/platform/macos/av_video.m b/src/platform/macos/av_video.m
+index 5ad931c..9a8771f 100644
+--- a/src/platform/macos/av_video.m
++++ b/src/platform/macos/av_video.m
+@@ -2,13 +2,233 @@
+  * @file src/platform/macos/av_video.m
+  * @brief Definitions for video capture on macOS.
+  */
++// standard includes
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
+ // local includes
+ #import "av_video.h"
+ 
++static void sckLogReset(void) {
++  const char *path = getenv("SUNSHINE_STATS_LOG");
++  if (!path || path[0] == '\0') {
++    return;
++  }
++  FILE *fp = fopen(path, "w");
++  if (fp) {
++    fclose(fp);
++  }
++}
++
++static void sckLog(const char *fmt, ...) {
++  char buf[512];
++  va_list ap;
++  va_start(ap, fmt);
++  vsnprintf(buf, sizeof(buf), fmt, ap);
++  va_end(ap);
++
++  const char *path = getenv("SUNSHINE_STATS_LOG");
++  if (path && path[0] != '\0') {
++    fputs(buf, stderr);
++    FILE *fp = fopen(path, "a");
++    if (fp) {
++      fputs(buf, fp);
++      fclose(fp);
++    }
++  }
++}
++
++static BOOL sckSupportsPixelFormat(OSType fmt) {
++  return fmt == kCVPixelFormatType_32BGRA ||
++         fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
++         fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
++         fmt == 'l10r' ||
++         fmt == 'xf44';
++}
++
++@interface SCKCaptureContext : NSObject <SCStreamOutput, SCStreamDelegate>
++
++@property (nonatomic, retain) SCStream *stream;
++@property (nonatomic, copy) FrameCallbackBlock callback;
++@property (nonatomic, assign) dispatch_semaphore_t signal;
++@property (nonatomic, assign) dispatch_queue_t queue;
++@property (nonatomic, assign) AVVideo *parent;
++@property (nonatomic, assign) BOOL stopped;
++@property (nonatomic, assign) uint64_t frameCount;
++@property (nonatomic, assign) uint64_t totalFrames;
++@property (nonatomic, assign) double statsWindowStart;
++@property (nonatomic, assign) double lastFrameTime;
++@property (nonatomic, assign) double maxGapMs;
++@property (nonatomic, assign) double totalCbMs;
++@property (nonatomic, assign) double maxCbMs;
++
++- (void)stop;
++
++@end
++
++@implementation SCKCaptureContext
++
++- (void)dealloc {
++  self.stream = nil;
++  self.callback = nil;
++  if (self.signal != nil) {
++    dispatch_release(self.signal);
++    self.signal = nil;
++  }
++  if (self.queue != nil) {
++    dispatch_release(self.queue);
++    self.queue = nil;
++  }
++  [super dealloc];
++}
++
++- (void)stop {
++  SCKCaptureContext *retainedSelf = [self retain];
++  AVVideo *parentRef = nil;
++  SCStream *streamToStop = nil;
++  dispatch_semaphore_t sigToSignal = nil;
++
++  @synchronized(self) {
++    if (self.stopped) {
++      [retainedSelf release];
++      return;
++    }
++    self.stopped = YES;
++    parentRef = self.parent;
++    self.parent = nil;
++    streamToStop = [self.stream retain];
++    self.stream = nil;
++    self.callback = nil;
++    sigToSignal = self.signal;
++    self.signal = nil;
++  }
++
++  if (parentRef != nil) {
++    @synchronized(parentRef) {
++      [parentRef.sckContexts removeObject:retainedSelf];
++    }
++  }
++
++  if (streamToStop) {
++    [streamToStop stopCaptureWithCompletionHandler:^(NSError *err) {
++      if (err) {
++        fprintf(stderr, "[SCK] stopCapture error: %s\n", [[err localizedDescription] UTF8String]);
++      }
++      if (sigToSignal) {
++        dispatch_semaphore_signal(sigToSignal);
++        dispatch_release(sigToSignal);
++      }
++      [streamToStop release];
++      [retainedSelf release];
++    }];
++  } else {
++    if (sigToSignal) {
++      dispatch_semaphore_signal(sigToSignal);
++      dispatch_release(sigToSignal);
++    }
++    [retainedSelf release];
++  }
++}
++
++- (void)stream:(SCStream *)stream
++  didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
++                 ofType:(SCStreamOutputType)type {
++  if (type != SCStreamOutputTypeScreen) {
++    return;
++  }
++  if (!CMSampleBufferIsValid(sampleBuffer)) {
++    return;
++  }
++  CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
++  if (!pb) {
++    return;
++  }
++
++  CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
++  if (attachments && CFArrayGetCount(attachments) > 0) {
++    CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
++    if (dict) {
++      CFTypeRef statusVal = CFDictionaryGetValue(dict, (const void *)SCStreamFrameInfoStatus);
++      if (statusVal && CFGetTypeID(statusVal) == CFNumberGetTypeID()) {
++        NSInteger status = 0;
++        CFNumberGetValue((CFNumberRef)statusVal, kCFNumberNSIntegerType, &status);
++        if (status != SCFrameStatusComplete && status != SCFrameStatusStarted) {
++          return;
++        }
++      }
++    }
++  }
++
++  FrameCallbackBlock cb = nil;
++  @synchronized(self) {
++    if (self.stopped || self.callback == nil) {
++      return;
++    }
++    cb = Block_copy(self.callback);
++  }
++
++  double now = CFAbsoluteTimeGetCurrent();
++  if (self.lastFrameTime > 0) {
++    double gapMs = (now - self.lastFrameTime) * 1000.0;
++    if (gapMs > self.maxGapMs) {
++      self.maxGapMs = gapMs;
++    }
++  }
++  self.lastFrameTime = now;
++  self.frameCount++;
++  self.totalFrames++;
++  if (self.totalFrames <= 2) {
++    sckLog("[SCK] Frame #%llu delivered (%zux%zu)\n",
++           (unsigned long long)self.totalFrames,
++           CVPixelBufferGetWidth(pb),
++           CVPixelBufferGetHeight(pb));
++  }
++
++  double cbStart = CFAbsoluteTimeGetCurrent();
++  bool keepGoing = cb(sampleBuffer);
++  double cbMs = (CFAbsoluteTimeGetCurrent() - cbStart) * 1000.0;
++  Block_release(cb);
++
++  self.totalCbMs += cbMs;
++  if (cbMs > self.maxCbMs) {
++    self.maxCbMs = cbMs;
++  }
++
++  double elapsed = CFAbsoluteTimeGetCurrent() - self.statsWindowStart;
++  if (elapsed >= 5.0) {
++    double fps = (double)self.frameCount / elapsed;
++    double avgCbMs = self.frameCount > 0 ? (self.totalCbMs / (double)self.frameCount) : 0.0;
++    sckLog("[SCK] Capture stats: %.1f fps (max gap %.2f ms, avg cb %.2f ms, max cb %.2f ms)\n",
++           fps, self.maxGapMs, avgCbMs, self.maxCbMs);
++    self.frameCount = 0;
++    self.statsWindowStart = CFAbsoluteTimeGetCurrent();
++    self.maxGapMs = 0;
++    self.totalCbMs = 0;
++    self.maxCbMs = 0;
++  }
++
++  if (!keepGoing) {
++    [self stop];
++  }
++}
++
++- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
++  if (error) {
++    sckLog("[SCK] Stream stopped with error: %s\n", [[error localizedDescription] UTF8String]);
++  }
++  [self stop];
++}
++
++@end
++
+ @implementation AVVideo
+ 
+ - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate {
+   self = [super init];
++  if (!self) {
++    return nil;
++  }
+ 
+   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+   if (!mode) {
+@@ -21,33 +241,45 @@ - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate {
+   self.frameWidth = (int) CGDisplayModeGetPixelWidth(mode);
+   self.frameHeight = (int) CGDisplayModeGetPixelHeight(mode);
+   self.minFrameDuration = CMTimeMake(1, frameRate);
+-  self.session = [[AVCaptureSession alloc] init];
++  self.sckFrameRate = frameRate;
++  NSMutableSet *contexts = [[NSMutableSet alloc] init];
++  self.sckContexts = contexts;
++  [contexts release];
++  self.session = nil;
+   self.videoOutputs = [[NSMapTable alloc] init];
+   self.captureCallbacks = [[NSMapTable alloc] init];
+   self.captureSignals = [[NSMapTable alloc] init];
+ 
+   CFRelease(mode);
+ 
+-  AVCaptureScreenInput *screenInput = [[AVCaptureScreenInput alloc] initWithDisplayID:self.displayID];
+-  [screenInput setMinFrameDuration:self.minFrameDuration];
+-
+-  if ([self.session canAddInput:screenInput]) {
+-    [self.session addInput:screenInput];
+-  } else {
+-    [screenInput release];
+-    return nil;
+-  }
+-
+-  [self.session startRunning];
+-
+   return self;
+ }
+ 
+ - (void)dealloc {
++  NSArray *remaining = nil;
++  @synchronized(self) {
++    remaining = [[self.sckContexts allObjects] copy];
++    [self.sckContexts removeAllObjects];
++    for (SCKCaptureContext *ctx in remaining) {
++      @synchronized(ctx) {
++        ctx.parent = nil;
++      }
++    }
++  }
++  for (SCKCaptureContext *ctx in remaining) {
++    [ctx stop];
++  }
++  [remaining release];
++  self.sckContexts = nil;
++
+   [self.videoOutputs release];
+   [self.captureCallbacks release];
+   [self.captureSignals release];
+-  [self.session stopRunning];
++  if (self.session != nil) {
++    [self.session stopRunning];
++    [self.session release];
++    self.session = nil;
++  }
+   [super dealloc];
+ }
+ 
+@@ -56,8 +288,35 @@ - (void)setFrameWidth:(int)frameWidth frameHeight:(int)frameHeight {
+   self.frameHeight = frameHeight;
+ }
+ 
+-- (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
++- (BOOL)ensureAVFoundationSession {
++  if (self.session != nil) {
++    return YES;
++  }
++
++  AVCaptureSession *session = [[AVCaptureSession alloc] init];
++  AVCaptureScreenInput *screenInput = [[AVCaptureScreenInput alloc] initWithDisplayID:self.displayID];
++  [screenInput setMinFrameDuration:self.minFrameDuration];
++
++  if ([session canAddInput:screenInput]) {
++    [session addInput:screenInput];
++    [screenInput release];
++  } else {
++    [screenInput release];
++    [session release];
++    return NO;
++  }
++
++  self.session = session;
++  [self.session startRunning];
++  return YES;
++}
++
++- (dispatch_semaphore_t)captureWithAVFoundation:(FrameCallbackBlock)frameCallback {
+   @synchronized(self) {
++    if (![self ensureAVFoundationSession]) {
++      return nil;
++    }
++
+     AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
+ 
+     [videoOutput setVideoSettings:@{
+@@ -70,6 +329,7 @@ - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
+     dispatch_queue_attr_t qos = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, DISPATCH_QUEUE_PRIORITY_HIGH);
+     dispatch_queue_t recordingQueue = dispatch_queue_create("videoCaptureQueue", qos);
+     [videoOutput setSampleBufferDelegate:self queue:recordingQueue];
++    dispatch_release(recordingQueue);
+ 
+     [self.session stopRunning];
+ 
+@@ -86,6 +346,7 @@ - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
+     [self.videoOutputs setObject:videoOutput forKey:videoConnection];
+     [self.captureCallbacks setObject:frameCallback forKey:videoConnection];
+     [self.captureSignals setObject:signal forKey:videoConnection];
++    [videoOutput release];
+ 
+     [self.session startRunning];
+ 
+@@ -93,6 +354,149 @@ - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
+   }
+ }
+ 
++- (dispatch_semaphore_t)captureWithScreenCaptureKit:(FrameCallbackBlock)frameCallback API_AVAILABLE(macos(12.3)) {
++  @autoreleasepool {
++    __block SCDisplay *foundDisplay = nil;
++    __block NSError *contentErr = nil;
++    dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
++    dispatch_retain(contentSem);
++    CGDirectDisplayID targetDisplayID = self.displayID;
++
++    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
++                                               onScreenWindowsOnly:NO
++                                                 completionHandler:^(SCShareableContent *content, NSError *error) {
++      if (error) {
++        contentErr = [error retain];
++      } else if (content) {
++        for (SCDisplay *d in content.displays) {
++          if (d.displayID == targetDisplayID) {
++            foundDisplay = [d retain];
++            break;
++          }
++        }
++      }
++      dispatch_semaphore_signal(contentSem);
++      dispatch_release(contentSem);
++    }];
++
++    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC));
++    if (dispatch_semaphore_wait(contentSem, timeout) != 0) {
++      dispatch_release(contentSem);
++      fprintf(stderr, "[SCK] Timed out fetching SCShareableContent for display=%u; falling back to AVFoundation\n",
++              (unsigned int)self.displayID);
++      return nil;
++    }
++    dispatch_release(contentSem);
++
++    if (contentErr != nil) {
++      fprintf(stderr, "[SCK] getShareableContent failed: %s; falling back to AVFoundation\n",
++              [[contentErr localizedDescription] UTF8String]);
++      [contentErr release];
++      [foundDisplay release];
++      return nil;
++    }
++
++    if (foundDisplay == nil) {
++      fprintf(stderr, "[SCK] Display %u not found in SCShareableContent; falling back to AVFoundation\n",
++              (unsigned int)self.displayID);
++      return nil;
++    }
++
++    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:foundDisplay excludingWindows:@[]];
++    [foundDisplay release];
++
++    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
++    cfg.width = (size_t)self.frameWidth;
++    cfg.height = (size_t)self.frameHeight;
++    cfg.pixelFormat = self.pixelFormat;
++    BOOL useNativeRate = (self.sckFrameRate >= 100);
++    cfg.minimumFrameInterval = useNativeRate ? kCMTimeZero : self.minFrameDuration;
++    cfg.queueDepth = 8;
++    cfg.showsCursor = YES;
++    cfg.scalesToFit = YES;
++    if ([cfg respondsToSelector:@selector(setCapturesAudio:)]) {
++      cfg.capturesAudio = NO;
++    }
++    if ([cfg respondsToSelector:@selector(setColorMatrix:)] &&
++        (self.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
++         self.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
++      cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
++    }
++
++    SCKCaptureContext *ctx = [[SCKCaptureContext alloc] init];
++    dispatch_queue_attr_t qos = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, DISPATCH_QUEUE_PRIORITY_HIGH);
++    ctx.queue = dispatch_queue_create("sunshine.sck.capture", qos);
++
++    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:ctx];
++    [filter release];
++    [cfg release];
++
++    NSError *addErr = nil;
++    if (![stream addStreamOutput:ctx type:SCStreamOutputTypeScreen sampleHandlerQueue:ctx.queue error:&addErr]) {
++      fprintf(stderr, "[SCK] addStreamOutput failed: %s\n",
++              addErr ? [[addErr localizedDescription] UTF8String] : "unknown");
++      [stream release];
++      [ctx release];
++      return nil;
++    }
++
++    dispatch_semaphore_t sig = dispatch_semaphore_create(0);
++    dispatch_retain(sig);
++    ctx.stream = stream;
++    ctx.callback = frameCallback;
++    ctx.signal = sig;
++    ctx.parent = self;
++    ctx.stopped = NO;
++    ctx.frameCount = 0;
++    ctx.totalFrames = 0;
++    ctx.statsWindowStart = CFAbsoluteTimeGetCurrent();
++    ctx.lastFrameTime = 0;
++    ctx.maxGapMs = 0;
++    ctx.totalCbMs = 0;
++    ctx.maxCbMs = 0;
++    [stream release];
++
++    unsigned long activeCount = 0;
++    @synchronized(self) {
++      [self.sckContexts addObject:ctx];
++      activeCount = (unsigned long)[self.sckContexts count];
++    }
++
++    SCKCaptureContext *retainedCtx = [ctx retain];
++    [ctx.stream startCaptureWithCompletionHandler:^(NSError *startErr) {
++      if (startErr) {
++        fprintf(stderr, "[SCK] startCapture failed: %s\n", [[startErr localizedDescription] UTF8String]);
++        [retainedCtx stop];
++      }
++      [retainedCtx release];
++    }];
++    [ctx release];
++
++    sckLogReset();
++    sckLog("[SCK] Started ScreenCaptureKit display=%u %dx%d @ %dfps (minInterval=%s) pixfmt=0x%08x queueDepth=8 (active=%lu)\n",
++           (unsigned int)self.displayID,
++           self.frameWidth,
++           self.frameHeight,
++           self.sckFrameRate,
++           useNativeRate ? "kCMTimeZero" : "1/fps",
++           (unsigned int)self.pixelFormat,
++           activeCount);
++    return sig;
++  }
++}
++
++- (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
++  if (@available(macOS 12.3, *)) {
++    if (sckSupportsPixelFormat(self.pixelFormat)) {
++      dispatch_semaphore_t sig = [self captureWithScreenCaptureKit:frameCallback];
++      if (sig != nil) {
++        return sig;
++      }
++    }
++  }
++  return [self captureWithAVFoundation:frameCallback];
++}
++
+ - (void)captureOutput:(AVCaptureOutput *)captureOutput
+   didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+          fromConnection:(AVCaptureConnection *)connection {
+diff --git a/src/platform/macos/display.mm b/src/platform/macos/display.mm
+index d5fe3d0..5a0750c 100644
+--- a/src/platform/macos/display.mm
++++ b/src/platform/macos/display.mm
+@@ -69,7 +69,8 @@ OSType videotoolbox_pixel_format(const video::config_t &config) {
+     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+       auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
+         auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
+-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
++        const bool need_cpu_lock = (av_capture.pixelFormat == kCVPixelFormatType_32BGRA);
++        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf, need_cpu_lock);
+ 
+         std::shared_ptr<img_t> img_out;
+         if (!pull_free_image_cb(img_out)) {
+@@ -96,6 +97,8 @@ capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const
+ 
+         old_data_retainer = nullptr;
+ 
++        img_out->frame_timestamp = std::chrono::steady_clock::now();
++
+         if (!push_captured_image_cb(std::move(img_out), true)) {
+           // got interrupt signal
+           // returning false here stops capture backend
+@@ -159,7 +162,8 @@ int dummy_img(img_t *img) override {
+ 
+       auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
+         auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
+-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
++        const bool need_cpu_lock = (av_capture.pixelFormat == kCVPixelFormatType_32BGRA);
++        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf, need_cpu_lock);
+ 
+         auto av_img = (av_img_t *) img;
+ 
+diff --git a/src/platform/macos/input.cpp b/src/platform/macos/input.cpp
+index 8b257a4..154e5d2 100644
+--- a/src/platform/macos/input.cpp
++++ b/src/platform/macos/input.cpp
+@@ -31,6 +31,10 @@ namespace platf {
+ 
+   platform_caps::caps_t get_capabilities() {
+     platform_caps::caps_t caps = 0;
++    if (config::input.native_pen_touch) {
++      caps |= platform_caps::pen_touch;
++    }
++
+     const auto runtime = virtualhid::create_runtime();
+     if (!runtime) {
+       return caps;
+@@ -40,9 +44,6 @@ namespace platf {
+     if (capabilities.supports_gamepad && virtualhid::configured_gamepad_supports_controller_extensions()) {
+       caps |= platform_caps::controller_touch;
+     }
+-    if (config::input.native_pen_touch && (capabilities.supports_touchscreen || capabilities.supports_pen_tablet)) {
+-      caps |= platform_caps::pen_touch;
+-    }
+ 
+     return caps;
+   }
+diff --git a/src/platform/macos/nv12_zero_device.cpp b/src/platform/macos/nv12_zero_device.cpp
+index 9770198..0789f6e 100644
+--- a/src/platform/macos/nv12_zero_device.cpp
++++ b/src/platform/macos/nv12_zero_device.cpp
+@@ -37,6 +37,11 @@ namespace platf {
+ 
+   int nv12_zero_device::convert(platf::img_t &img) {
+     auto *av_img = (av_img_t *) &img;
++    if (!av_img->pixel_buffer || !av_img->pixel_buffer->buf) {
++      return -1;
++    }
++
++    CVPixelBufferRef pb = av_img->pixel_buffer->buf;
+ 
+     // Release any existing CVPixelBuffer previously retained for encoding
+     av_buffer_unref(&av_frame->buf[0]);
+@@ -46,10 +51,15 @@ namespace platf {
+     //
+     // The presence of the AVBufferRef allows FFmpeg to simply add a reference to the buffer
+     // rather than having to perform a deep copy of the data buffers in avcodec_send_frame().
+-    av_frame->buf[0] = av_buffer_create((uint8_t *) CFRetain(av_img->pixel_buffer->buf), 0, free_buffer, nullptr, 0);
++    av_frame->buf[0] = av_buffer_create((uint8_t *) CFRetain(pb), 0, free_buffer, nullptr, 0);
+ 
+     // Place a CVPixelBufferRef at data[3] as required by AV_PIX_FMT_VIDEOTOOLBOX
+-    av_frame->data[3] = (uint8_t *) av_img->pixel_buffer->buf;
++    av_frame->data[3] = (uint8_t *) pb;
++
++    // Drop pool references/read-lock immediately so SCStream IOSurfaces return promptly
++    av_img->pixel_buffer.reset();
++    av_img->sample_buffer.reset();
++    av_img->data = nullptr;
+ 
+     return 0;
+   }
+@@ -64,6 +74,12 @@ namespace platf {
+     return 0;
+   }
+ 
++  void nv12_zero_device::set_resolution(int width, int height) {
++    if (resolution_fn && display) {
++      resolution_fn(this->display, width, height);
++    }
++  }
++
+   int nv12_zero_device::init(void *display, pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn) {
+     pixel_format_fn(display, pix_fmt == pix_fmt_e::nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+ 
+diff --git a/src/platform/macos/nv12_zero_device.h b/src/platform/macos/nv12_zero_device.h
+index bd92b02..78e8869 100644
+--- a/src/platform/macos/nv12_zero_device.h
++++ b/src/platform/macos/nv12_zero_device.h
+@@ -49,6 +49,8 @@ namespace platf {
+      */
+     int init(void *display, pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn);
+ 
++    void set_resolution(int width, int height);
++
+     /**
+      * @brief Forward a captured AVFoundation frame to FFmpeg without copying.
+      *
+diff --git a/src/platform/macos/vt_direct_encoder.cpp b/src/platform/macos/vt_direct_encoder.cpp
+new file mode 100644
+index 0000000..bbd4841
+--- /dev/null
++++ b/src/platform/macos/vt_direct_encoder.cpp
+@@ -0,0 +1,510 @@
++/**
++ * @file src/platform/macos/vt_direct_encoder.cpp
++ * @brief Definitions for direct zero-lag VideoToolbox encoder on macOS.
++ */
++
++// system includes
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreMedia/CoreMedia.h>
++#include <CoreVideo/CoreVideo.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++// standard includes
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++// local includes
++#include "src/logging.h"
++#include "src/platform/macos/av_img_t.h"
++#include "src/platform/macos/vt_direct_encoder.h"
++
++namespace platf {
++  namespace {
++    constexpr uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
++
++    void set_vt_bool(VTCompressionSessionRef session, CFStringRef key, bool value, const char *name) {
++      OSStatus st = VTSessionSetProperty(session, key, value ? kCFBooleanTrue : kCFBooleanFalse);
++      if (st != noErr && st != kVTPropertyNotSupportedErr) {
++        BOOST_LOG(warning) << "vt_direct: failed setting " << name << " (" << st << ")";
++      }
++    }
++
++    void set_vt_int(VTCompressionSessionRef session, CFStringRef key, int value, const char *name) {
++      CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &value);
++      if (!num) {
++        return;
++      }
++      OSStatus st = VTSessionSetProperty(session, key, num);
++      CFRelease(num);
++      if (st != noErr && st != kVTPropertyNotSupportedErr) {
++        BOOST_LOG(warning) << "vt_direct: failed setting " << name << " (" << st << ")";
++      }
++    }
++
++    void set_vt_double(VTCompressionSessionRef session, CFStringRef key, double value, const char *name) {
++      CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &value);
++      if (!num) {
++        return;
++      }
++      OSStatus st = VTSessionSetProperty(session, key, num);
++      CFRelease(num);
++      if (st != noErr && st != kVTPropertyNotSupportedErr) {
++        BOOST_LOG(warning) << "vt_direct: failed setting " << name << " (" << st << ")";
++      }
++    }
++
++    void set_vt_cfstr(VTCompressionSessionRef session, CFStringRef key, CFStringRef value, const char *name) {
++      if (!value) {
++        return;
++      }
++      OSStatus st = VTSessionSetProperty(session, key, value);
++      if (st != noErr && st != kVTPropertyNotSupportedErr) {
++        BOOST_LOG(warning) << "vt_direct: failed setting " << name << " (" << st << ")";
++      }
++    }
++
++    void append_nalu(std::vector<uint8_t> &dst, const uint8_t *data, size_t size) {
++      if (!data || size == 0) {
++        return;
++      }
++      dst.insert(dst.end(), std::begin(kAnnexBStartCode), std::end(kAnnexBStartCode));
++      dst.insert(dst.end(), data, data + size);
++    }
++
++    void append_parameter_sets(
++      std::vector<uint8_t> &dst,
++      CMFormatDescriptionRef fmt,
++      CMVideoCodecType codec_type,
++      bool emit_ps,
++      int &nal_len_bytes_out
++    ) {
++      nal_len_bytes_out = 4;
++      if (!fmt) {
++        return;
++      }
++
++      size_t ps_count = 0;
++      int nal_len_hdr = 4;
++      if (codec_type == kCMVideoCodecType_H264) {
++        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &ps_count, &nal_len_hdr) == noErr) {
++          if (nal_len_hdr >= 1 && nal_len_hdr <= 4) {
++            nal_len_bytes_out = nal_len_hdr;
++          }
++          if (emit_ps) {
++            for (size_t i = 0; i < ps_count; ++i) {
++              const uint8_t *ps_ptr = nullptr;
++              size_t ps_len = 0;
++              if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps_ptr, &ps_len, nullptr, nullptr) == noErr) {
++                append_nalu(dst, ps_ptr, ps_len);
++              }
++            }
++          }
++        }
++      } else if (codec_type == kCMVideoCodecType_HEVC) {
++        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, nullptr, nullptr, &ps_count, &nal_len_hdr) == noErr) {
++          if (nal_len_hdr >= 1 && nal_len_hdr <= 4) {
++            nal_len_bytes_out = nal_len_hdr;
++          }
++          if (emit_ps) {
++            for (size_t i = 0; i < ps_count; ++i) {
++              const uint8_t *ps_ptr = nullptr;
++              size_t ps_len = 0;
++              if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps_ptr, &ps_len, nullptr, nullptr) == noErr) {
++                append_nalu(dst, ps_ptr, ps_len);
++              }
++            }
++          }
++        }
++      }
++    }
++  }  // namespace
++
++  struct vt_direct_encoder_t::impl_t {
++    VTCompressionSessionRef session = nullptr;
++    CVPixelBufferRef current_pb = nullptr;
++    CMVideoCodecType codec_type = kCMVideoCodecType_H264;
++    int fps = 60;
++
++    std::mutex mtx;
++    std::condition_variable cv;
++    uint64_t submitted_seq = 0;
++    uint64_t expected_seq = 0;
++    bool result_ready = false;
++    OSStatus result_status = noErr;
++    bool result_idr = false;
++    std::vector<uint8_t> result_data;
++    std::vector<uint8_t> block_scratch;
++
++    uint64_t stats_frames = 0;
++    uint64_t stats_idrs = 0;
++    double stats_total_ms = 0.0;
++    double stats_max_ms = 0.0;
++    double stats_max_gap_ms = 0.0;
++    std::chrono::steady_clock::time_point stats_window_start {};
++    std::chrono::steady_clock::time_point stats_last_done {};
++
++    ~impl_t() {
++      if (session) {
++        VTCompressionSessionInvalidate(session);
++        CFRelease(session);
++        session = nullptr;
++      }
++      if (current_pb) {
++        CVPixelBufferRelease(current_pb);
++        current_pb = nullptr;
++      }
++    }
++
++    static void output_callback(
++      void *outputCallbackRefCon,
++      void *sourceFrameRefCon,
++      OSStatus status,
++      VTEncodeInfoFlags infoFlags,
++      CMSampleBufferRef sampleBuffer
++    ) {
++      (void) infoFlags;
++      auto *self = static_cast<impl_t *>(outputCallbackRefCon);
++      const uint64_t seq = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sourceFrameRefCon));
++
++      std::lock_guard<std::mutex> lock(self->mtx);
++      if (seq != self->expected_seq) {
++        return;
++      }
++
++      self->result_status = status;
++      self->result_idr = false;
++      self->result_data.clear();
++
++      if (status == noErr && sampleBuffer != nullptr) {
++        bool is_idr = true;
++        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
++        if (attachments && CFArrayGetCount(attachments) > 0) {
++          auto dict = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
++          if (dict) {
++            auto not_sync = static_cast<CFBooleanRef>(CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync));
++            if (not_sync != nullptr && CFBooleanGetValue(not_sync)) {
++              is_idr = false;
++            }
++          }
++        }
++        self->result_idr = is_idr;
++
++        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
++        const size_t total_len = block ? CMBlockBufferGetDataLength(block) : 0;
++        self->result_data.reserve(total_len + 256);
++
++        int nal_len_bytes = 4;
++        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
++        append_parameter_sets(self->result_data, fmt, self->codec_type, is_idr || seq == 1, nal_len_bytes);
++
++        if (block && total_len > 0) {
++          self->block_scratch.resize(total_len);
++          OSStatus copy_st = CMBlockBufferCopyDataBytes(block, 0, total_len, self->block_scratch.data());
++          if (copy_st == kCMBlockBufferNoErr) {
++            size_t offset = 0;
++            while (offset + static_cast<size_t>(nal_len_bytes) <= total_len) {
++              uint32_t nalu_len = 0;
++              for (int i = 0; i < nal_len_bytes; ++i) {
++                nalu_len = (nalu_len << 8) | self->block_scratch[offset + static_cast<size_t>(i)];
++              }
++              offset += static_cast<size_t>(nal_len_bytes);
++              if (nalu_len == 0 || offset + nalu_len > total_len) {
++                break;
++              }
++              append_nalu(self->result_data, self->block_scratch.data() + offset, nalu_len);
++              offset += nalu_len;
++            }
++          } else {
++            self->result_status = copy_st;
++            self->result_data.clear();
++          }
++        }
++      }
++
++      self->result_ready = true;
++      self->cv.notify_one();
++    }
++
++    void record_stats(double enc_ms, bool is_idr) {
++      auto now = std::chrono::steady_clock::now();
++      if (stats_window_start == std::chrono::steady_clock::time_point {}) {
++        stats_window_start = now;
++      }
++      if (stats_last_done != std::chrono::steady_clock::time_point {}) {
++        double gap_ms = std::chrono::duration<double, std::milli>(now - stats_last_done).count();
++        if (gap_ms > stats_max_gap_ms) {
++          stats_max_gap_ms = gap_ms;
++        }
++      }
++      stats_last_done = now;
++      stats_frames++;
++      if (is_idr) {
++        stats_idrs++;
++      }
++      stats_total_ms += enc_ms;
++      if (enc_ms > stats_max_ms) {
++        stats_max_ms = enc_ms;
++      }
++
++      double elapsed_s = std::chrono::duration<double>(now - stats_window_start).count();
++      if (elapsed_s >= 5.0) {
++        double out_fps = static_cast<double>(stats_frames) / elapsed_s;
++        double avg_enc = stats_frames > 0 ? (stats_total_ms / static_cast<double>(stats_frames)) : 0.0;
++        char buf[256];
++        std::snprintf(
++          buf,
++          sizeof(buf),
++          "[VT-DIRECT] Encode stats: %.1f fps (avg enc %.2f ms, max enc %.2f ms, max gap %.2f ms, idr=%llu, lag=0)\n",
++          out_fps,
++          avg_enc,
++          stats_max_ms,
++          stats_max_gap_ms,
++          static_cast<unsigned long long>(stats_idrs)
++        );
++        const char *log_path = std::getenv("SUNSHINE_STATS_LOG");
++        if (log_path && log_path[0] != '\0') {
++          std::fputs(buf, stderr);
++          if (FILE *fp = std::fopen(log_path, "a")) {
++            std::fputs(buf, fp);
++            std::fclose(fp);
++          }
++        }
++        stats_frames = 0;
++        stats_idrs = 0;
++        stats_total_ms = 0.0;
++        stats_max_ms = 0.0;
++        stats_max_gap_ms = 0.0;
++        stats_window_start = now;
++      }
++    }
++  };
++
++  vt_direct_encoder_t::vt_direct_encoder_t():
++      impl(std::make_unique<impl_t>()) {
++  }
++
++  vt_direct_encoder_t::~vt_direct_encoder_t() = default;
++
++  bool vt_direct_encoder_t::init(
++    int width,
++    int height,
++    int framerate,
++    int64_t bitrate_bps,
++    int video_format,
++    int bit_depth,
++    int colorspace_enum,
++    bool full_range
++  ) {
++    (void) full_range;
++
++    if (video_format != 0 && video_format != 1) {
++      return false;
++    }
++    if (video_format == 0 && bit_depth != 8) {
++      return false;
++    }
++
++    impl->codec_type = (video_format == 0) ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC;
++    impl->fps = std::max(framerate, 1);
++
++    CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
++      kCFAllocatorDefault,
++      1,
++      &kCFTypeDictionaryKeyCallBacks,
++      &kCFTypeDictionaryValueCallBacks
++    );
++    if (!spec) {
++      return false;
++    }
++    CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
++
++    VTCompressionSessionRef session = nullptr;
++    OSStatus st = VTCompressionSessionCreate(
++      kCFAllocatorDefault,
++      width,
++      height,
++      impl->codec_type,
++      spec,
++      nullptr,
++      kCFAllocatorDefault,
++      &impl_t::output_callback,
++      impl.get(),
++      &session
++    );
++    CFRelease(spec);
++
++    if (st != noErr || !session) {
++      BOOST_LOG(warning) << "vt_direct: VTCompressionSessionCreate failed (" << st << "), falling back";
++      return false;
++    }
++
++    impl->session = session;
++
++    set_vt_bool(session, kVTCompressionPropertyKey_RealTime, true, "RealTime");
++    set_vt_bool(session, kVTCompressionPropertyKey_AllowFrameReordering, false, "AllowFrameReordering");
++
++    int clamped_br = static_cast<int>(std::clamp<int64_t>(bitrate_bps, 500000, 200000000));
++    set_vt_int(session, kVTCompressionPropertyKey_AverageBitRate, clamped_br, "AverageBitRate");
++    set_vt_int(session, kVTCompressionPropertyKey_ExpectedFrameRate, impl->fps, "ExpectedFrameRate");
++    set_vt_int(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1000000, "MaxKeyFrameInterval");
++    set_vt_double(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 100000.0, "MaxKeyFrameIntervalDuration");
++
++    if (video_format == 0) {
++      set_vt_cfstr(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel, "ProfileLevel");
++    } else {
++      CFStringRef hevc_prof = (bit_depth == 10) ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel;
++      set_vt_cfstr(session, kVTCompressionPropertyKey_ProfileLevel, hevc_prof, "ProfileLevel");
++    }
++
++    // Apply colorimetry matching video::colorspace_e (0=rec601, 1=rec709, 2=bt2020sdr, 3=bt2020)
++    switch (colorspace_enum) {
++      case 0:
++        set_vt_cfstr(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_SMPTE_C, "ColorPrimaries");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, "TransferFunction");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4, "YCbCrMatrix");
++        break;
++      case 2:
++        set_vt_cfstr(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020, "ColorPrimaries");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_2020, "TransferFunction");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020, "YCbCrMatrix");
++        break;
++      case 3:
++        set_vt_cfstr(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020, "ColorPrimaries");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, "TransferFunction");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020, "YCbCrMatrix");
++        break;
++      case 1:
++      default:
++        set_vt_cfstr(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2, "ColorPrimaries");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2, "TransferFunction");
++        set_vt_cfstr(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2, "YCbCrMatrix");
++        break;
++    }
++
++    st = VTCompressionSessionPrepareToEncodeFrames(session);
++    if (st != noErr) {
++      BOOST_LOG(warning) << "vt_direct: VTCompressionSessionPrepareToEncodeFrames failed (" << st << "), falling back";
++      VTCompressionSessionInvalidate(session);
++      CFRelease(session);
++      impl->session = nullptr;
++      return false;
++    }
++
++    BOOST_LOG(info) << "Initialized direct zero-lag VideoToolbox encoder ("
++                    << (video_format == 0 ? "H.264" : "HEVC") << " "
++                    << width << "x" << height << " @ " << impl->fps << "fps, "
++                    << clamped_br << " bps)";
++    return true;
++  }
++
++  int vt_direct_encoder_t::convert(img_t &img) {
++    auto *av_img = static_cast<av_img_t *>(&img);
++    if (!av_img->pixel_buffer || !av_img->pixel_buffer->buf) {
++      return -1;
++    }
++
++    CVPixelBufferRef pb = CVPixelBufferRetain(av_img->pixel_buffer->buf);
++    CVBufferRemoveAttachment(pb, kCVImageBufferCGColorSpaceKey);
++    if (impl->current_pb) {
++      CVPixelBufferRelease(impl->current_pb);
++    }
++    impl->current_pb = pb;
++
++    // Release capture pool references promptly so SCStream IOSurfaces return immediately
++    av_img->pixel_buffer.reset();
++    av_img->sample_buffer.reset();
++    av_img->data = nullptr;
++    return 0;
++  }
++
++  vt_encoded_frame_t vt_direct_encoder_t::encode_frame(int64_t frame_index, bool force_idr) {
++    vt_encoded_frame_t empty_out;
++    if (!impl || !impl->session || !impl->current_pb) {
++      return empty_out;
++    }
++
++    const auto enc_start = std::chrono::steady_clock::now();
++
++    CFDictionaryRef frame_props = nullptr;
++    if (force_idr) {
++      const void *keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
++      const void *vals[] = {kCFBooleanTrue};
++      frame_props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    }
++
++    uint64_t seq = 0;
++    {
++      std::lock_guard<std::mutex> lock(impl->mtx);
++      seq = ++impl->submitted_seq;
++      impl->expected_seq = seq;
++      impl->result_ready = false;
++      impl->result_status = noErr;
++      impl->result_idr = false;
++      impl->result_data.clear();
++    }
++
++    const CMTime pts = CMTimeMake(frame_index, impl->fps);
++    OSStatus st = VTCompressionSessionEncodeFrame(
++      impl->session,
++      impl->current_pb,
++      pts,
++      kCMTimeInvalid,
++      frame_props,
++      reinterpret_cast<void *>(static_cast<uintptr_t>(seq)),
++      nullptr
++    );
++    if (frame_props) {
++      CFRelease(frame_props);
++    }
++
++    if (st != noErr) {
++      BOOST_LOG(error) << "vt_direct: VTCompressionSessionEncodeFrame failed (" << st << ")";
++      return empty_out;
++    }
++
++    bool ready = false;
++    {
++      std::unique_lock<std::mutex> lock(impl->mtx);
++      ready = impl->cv.wait_for(lock, std::chrono::milliseconds(200), [&] {
++        return impl->result_ready;
++      });
++    }
++
++    if (!ready) {
++      VTCompressionSessionCompleteFrames(impl->session, pts);
++      std::unique_lock<std::mutex> lock(impl->mtx);
++      ready = impl->cv.wait_for(lock, std::chrono::milliseconds(100), [&] {
++        return impl->result_ready;
++      });
++    }
++
++    vt_encoded_frame_t out;
++    bool ok = false;
++    {
++      std::lock_guard<std::mutex> lock(impl->mtx);
++      if (ready && impl->result_status == noErr && !impl->result_data.empty()) {
++        out.data = std::move(impl->result_data);
++        out.frame_index = frame_index;
++        out.idr = impl->result_idr;
++        ok = true;
++      } else {
++        BOOST_LOG(error) << "vt_direct: frame encode incomplete ready=" << ready << " status=" << impl->result_status;
++      }
++      impl->expected_seq = 0;
++    }
++
++    if (!ok) {
++      return empty_out;
++    }
++
++    const double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - enc_start).count();
++    impl->record_stats(enc_ms, out.idr);
++    return out;
++  }
++
++}  // namespace platf
+diff --git a/src/platform/macos/vt_direct_encoder.h b/src/platform/macos/vt_direct_encoder.h
+new file mode 100644
+index 0000000..a779532
+--- /dev/null
++++ b/src/platform/macos/vt_direct_encoder.h
+@@ -0,0 +1,83 @@
++/**
++ * @file src/platform/macos/vt_direct_encoder.h
++ * @brief Declarations for direct zero-lag VideoToolbox encoder on macOS.
++ */
++#pragma once
++
++// standard includes
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++// local includes
++#include "src/platform/common.h"
++
++namespace platf {
++
++  /**
++   * @brief Encoded frame payload and metadata produced by vt_direct_encoder_t.
++   */
++  struct vt_encoded_frame_t {
++    std::vector<uint8_t> data;  ///< Annex-B encoded bitstream bytes.
++    int64_t frame_index = 0;  ///< Frame index assigned by the encode loop.
++    bool idr = false;  ///< True if the encoded frame is an IDR keyframe.
++  };
++
++  /**
++   * @brief Direct synchronous VideoToolbox hardware encoder bypassing FFmpeg frame queueing.
++   */
++  class vt_direct_encoder_t {
++  public:
++    vt_direct_encoder_t();
++    ~vt_direct_encoder_t();
++
++    vt_direct_encoder_t(const vt_direct_encoder_t &) = delete;
++    vt_direct_encoder_t &operator=(const vt_direct_encoder_t &) = delete;
++
++    /**
++     * @brief Initialize a zero-lag VideoToolbox compression session.
++     *
++     * @param width Target encoded width in pixels.
++     * @param height Target encoded height in pixels.
++     * @param framerate Target stream framerate.
++     * @param bitrate_bps Target average bitrate in bits per second.
++     * @param video_format Sunshine videoFormat (0 = H.264, 1 = HEVC).
++     * @param bit_depth Bit depth (8 or 10).
++     * @param colorspace_enum Integer cast of video::colorspace_e.
++     * @param full_range True when full-range video is negotiated.
++     * @return True if initialization succeeded; false otherwise.
++     */
++    bool init(
++      int width,
++      int height,
++      int framerate,
++      int64_t bitrate_bps,
++      int video_format,
++      int bit_depth,
++      int colorspace_enum,
++      bool full_range
++    );
++
++    /**
++     * @brief Capture the CVPixelBuffer reference from img without copying pixels.
++     *
++     * @param img Captured macOS image wrapper.
++     * @return 0 on success, -1 on invalid pixel buffer.
++     */
++    int convert(img_t &img);
++
++    /**
++     * @brief Synchronously encode the latest converted CVPixelBuffer with zero frame lag.
++     *
++     * @param frame_index Monotonic frame index from Sunshine's encode loop.
++     * @param force_idr True to force an IDR keyframe.
++     * @return Encoded frame struct (empty data on failure).
++     */
++    vt_encoded_frame_t encode_frame(int64_t frame_index, bool force_idr);
++
++  private:
++    struct impl_t;
++    std::unique_ptr<impl_t> impl;
++  };
++
++}  // namespace platf
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..b0cb982 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -7,6 +7,8 @@
+ #include <array>
+ #include <atomic>
+ #include <bitset>
++#include <cstdio>
++#include <cstdlib>
+ #include <list>
+ #include <thread>
+ #include <utility>
+@@ -42,6 +44,11 @@ extern "C" {
+ }
+ #endif
+ 
++#ifdef __APPLE__
++  #include "src/platform/macos/nv12_zero_device.h"
++  #include "src/platform/macos/vt_direct_encoder.h"
++#endif
++
+ using namespace std::literals;
+ 
+ namespace video {
+@@ -618,6 +625,57 @@ namespace video {
+     bool force_idr = false;
+   };
+ 
++#ifdef __APPLE__
++  /**
++   * @brief Direct zero-lag VideoToolbox encode session on macOS.
++   */
++  class vt_direct_encode_session_t: public encode_session_t {
++  public:
++    vt_direct_encode_session_t(
++      std::unique_ptr<platf::avcodec_encode_device_t> encode_device,
++      std::unique_ptr<platf::vt_direct_encoder_t> direct_encoder
++    ):
++        device(std::move(encode_device)),
++        encoder(std::move(direct_encoder)) {
++    }
++
++    int convert(platf::img_t &img) override {
++      if (!encoder) {
++        return -1;
++      }
++      return encoder->convert(img);
++    }
++
++    void request_idr_frame() override {
++      force_idr = true;
++    }
++
++    void request_normal_frame() override {
++      force_idr = false;
++    }
++
++    void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) override {
++      (void) first_frame;
++      (void) last_frame;
++      force_idr = true;
++    }
++
++    platf::vt_encoded_frame_t encode_frame(int64_t frame_index) {
++      if (!encoder) {
++        return {};
++      }
++      auto result = encoder->encode_frame(frame_index, force_idr);
++      force_idr = false;
++      return result;
++    }
++
++  private:
++    std::unique_ptr<platf::avcodec_encode_device_t> device;
++    std::unique_ptr<platf::vt_direct_encoder_t> encoder;
++    bool force_idr = false;
++  };
++#endif
++
+   /**
+    * @brief Context object used while synchronizing encode sessions.
+    */
+@@ -1823,6 +1881,65 @@ namespace video {
+    * @param frame_timestamp Capture timestamp associated with the encoded frame.
+    * @return 0 when packets are queued; nonzero when encoding or packetization fails.
+    */
++#ifdef __APPLE__
++  static void record_enc_stats(double enc_ms, int emitted_pkts) {
++    thread_local uint64_t enc_packets = 0;
++    thread_local double enc_total_ms = 0.0;
++    thread_local double enc_max_ms = 0.0;
++    thread_local double enc_max_gap_ms = 0.0;
++    thread_local std::chrono::steady_clock::time_point enc_window_start {};
++    thread_local std::chrono::steady_clock::time_point enc_last_pkt_time {};
++
++    auto now = std::chrono::steady_clock::now();
++    if (enc_window_start == std::chrono::steady_clock::time_point {}) {
++      enc_window_start = now;
++    }
++    if (emitted_pkts > 0) {
++      if (enc_last_pkt_time != std::chrono::steady_clock::time_point {}) {
++        double gap_ms = std::chrono::duration<double, std::milli>(now - enc_last_pkt_time).count();
++        if (gap_ms > enc_max_gap_ms) {
++          enc_max_gap_ms = gap_ms;
++        }
++      }
++      enc_last_pkt_time = now;
++      enc_packets += (uint64_t) emitted_pkts;
++    }
++    enc_total_ms += enc_ms;
++    if (enc_ms > enc_max_ms) {
++      enc_max_ms = enc_ms;
++    }
++
++    double elapsed_s = std::chrono::duration<double>(now - enc_window_start).count();
++    if (elapsed_s >= 5.0) {
++      double fps = (double) enc_packets / elapsed_s;
++      double avg_enc = enc_packets > 0 ? (enc_total_ms / (double) enc_packets) : 0.0;
++      char buf[256];
++      std::snprintf(
++        buf,
++        sizeof(buf),
++        "[ENC] Encode stats: %.1f fps (avg enc %.2f ms, max enc %.2f ms, max gap %.2f ms)\n",
++        fps,
++        avg_enc,
++        enc_max_ms,
++        enc_max_gap_ms
++      );
++      const char *log_path = std::getenv("SUNSHINE_STATS_LOG");
++      if (log_path && log_path[0] != '\0') {
++        std::fputs(buf, stderr);
++        if (FILE *fp = std::fopen(log_path, "a")) {
++          std::fputs(buf, fp);
++          std::fclose(fp);
++        }
++      }
++      enc_packets = 0;
++      enc_total_ms = 0.0;
++      enc_max_ms = 0.0;
++      enc_max_gap_ms = 0.0;
++      enc_window_start = now;
++    }
++  }
++#endif
++
+   int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+     auto &frame = session.device->frame;
+     frame->pts = frame_nr;
+@@ -1832,6 +1949,11 @@ namespace video {
+     auto &sps = session.sps;
+     auto &vps = session.vps;
+ 
++#ifdef __APPLE__
++    auto enc_start = std::chrono::steady_clock::now();
++    int emitted_pkts = 0;
++#endif
++
+     // send the frame to the encoder
+     auto ret = avcodec_send_frame(ctx.get(), frame);
+     if (ret < 0) {
+@@ -1847,6 +1969,10 @@ namespace video {
+ 
+       ret = avcodec_receive_packet(ctx.get(), av_packet);
+       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
++#ifdef __APPLE__
++        double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - enc_start).count();
++        record_enc_stats(enc_ms, emitted_pkts);
++#endif
+         return 0;
+       } else if (ret < 0) {
+         return ret;
+@@ -1892,6 +2018,9 @@ namespace video {
+       packet->replacements = &session.replacements;
+       packet->channel_data = channel_data;
+       packets->raise(std::move(packet));
++#ifdef __APPLE__
++      emitted_pkts++;
++#endif
+     }
+ 
+     return 0;
+@@ -1927,6 +2056,29 @@ namespace video {
+     return 0;
+   }
+ 
++#ifdef __APPLE__
++  int encode_vt_direct(
++    int64_t frame_nr,
++    vt_direct_encode_session_t &session,
++    safe::mail_raw_t::queue_t<packet_t> &packets,
++    void *channel_data,
++    std::optional<std::chrono::steady_clock::time_point> frame_timestamp
++  ) {
++    auto encoded_frame = session.encode_frame(frame_nr);
++    if (encoded_frame.data.empty()) {
++      BOOST_LOG(error) << "vt_direct returned empty packet";
++      return -1;
++    }
++
++    auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
++    packet->channel_data = channel_data;
++    packet->frame_timestamp = frame_timestamp;
++    packets->raise(std::move(packet));
++
++    return 0;
++  }
++#endif
++
+   /**
+    * @brief Encode one captured frame and queue packets for transmission.
+    *
+@@ -1942,6 +2094,10 @@ namespace video {
+       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
+     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
+       return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
++#ifdef __APPLE__
++    } else if (auto vt_session = dynamic_cast<vt_direct_encode_session_t *>(&session)) {
++      return encode_vt_direct(frame_nr, *vt_session, packets, channel_data, frame_timestamp);
++#endif
+     }
+ 
+     return -1;
+@@ -2375,6 +2531,30 @@ namespace video {
+   std::unique_ptr<encode_session_t> make_encode_session(platf::display_t *disp, const encoder_t &encoder, const config_t &config, int width, int height, std::unique_ptr<platf::encode_device_t> encode_device) {
+     if (dynamic_cast<platf::avcodec_encode_device_t *>(encode_device.get())) {
+       auto avcodec_encode_device = boost::dynamic_pointer_cast<platf::avcodec_encode_device_t>(std::move(encode_device));
++#ifdef __APPLE__
++      if (encoder.name == "videotoolbox" && (config.videoFormat == 0 || config.videoFormat == 1)) {
++        if (auto *nv12 = dynamic_cast<platf::nv12_zero_device *>(avcodec_encode_device.get())) {
++          nv12->set_resolution(config.width, config.height);
++          const int64_t bitrate_bps = static_cast<int64_t>(
++            (config::video.max_bitrate > 0) ? std::min(config.bitrate, config::video.max_bitrate) : config.bitrate
++          ) * 1000LL;
++          auto vt_enc = std::make_unique<platf::vt_direct_encoder_t>();
++          if (vt_enc->init(
++                config.width,
++                config.height,
++                config.framerate,
++                bitrate_bps,
++                config.videoFormat,
++                static_cast<int>(nv12->colorspace.bit_depth),
++                static_cast<int>(nv12->colorspace.colorspace),
++                nv12->colorspace.full_range
++              )) {
++            return std::make_unique<vt_direct_encode_session_t>(std::move(avcodec_encode_device), std::move(vt_enc));
++          }
++          BOOST_LOG(warning) << "vt_direct init failed; falling back to FFmpeg avcodec";
++        }
++      }
++#endif
+       return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device));
+     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
+       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
