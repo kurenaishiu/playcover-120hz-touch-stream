@@ -97,11 +97,15 @@
 │       └── RemoteTouchBridge.swift # AF_UNIX SOCK_DGRAM 多指觸控接收與注入
 ├── tools/
 │   └── awdl_guard.c                # PF_ROUTE 事件驅動 awdl0 抑制工具
-└── scripts/
-    ├── build_playtools.sh          # swiftc + clang + vtool 建置 PlayTools.framework
-    ├── restore_playtools.sh        # 一鍵還原原版 PlayTools.framework
-    ├── run_sunshine_touch.sh       # 啟動自編譯 Sunshine wrapper
-    └── test_touch_bridge.py        # 觸控橋雙指發包冒煙測試
+├── scripts/
+│   ├── build_playtools.sh          # swiftc + clang + vtool 建置 PlayTools.framework
+│   ├── restore_playtools.sh        # 一鍵還原原版 PlayTools.framework
+│   ├── run_sunshine_touch.sh       # 啟動自編譯 Sunshine wrapper
+│   └── test_touch_bridge.py        # 觸控橋雙指發包冒煙測試
+└── sidecar-120hz/
+    ├── sidecar_120hz.m             # Sidecar 雙模 120Hz Re-export 包裝模組（<=60 原生 VSync / 120 抽幀呈現）
+    ├── install_sidecar_120hz.sh    # 一鍵編譯並安裝 Sidecar 120Hz PlayTools
+    └── restore_stock_playtools.sh  # 一鍵從 PlayCover.app 還原官方原版 PlayTools
 ```
 
 ---
@@ -193,6 +197,29 @@ git -C upstream/DeskPad apply "$PWD/patches/deskpad-c3349f0.patch"
   - 啟用子母畫面（PiP）：`關閉`
 - **關閉順序提醒**：
   > 結束遊玩時，請**先用 `Cmd + Q` 關閉遊戲，再關閉 DeskPad**；若先關閉 DeskPad，綁定在該虛擬 `NSScreen` 上的 120Hz `_NSDisplayLink` 會因顯示器消失而導致遊戲畫面與輸入迴圈卡住。
+
+---
+
+## 替代方案：Sidecar 120Hz 物理／觸控模式（`sidecar-120hz/`）
+
+若現場沒有可鎖定 5GHz Channel 149 的路由器、只能使用 **macOS 原生 Sidecar**（螢幕上限 60Hz），可使用此輕量級 re-export 包裝層，不須重編完整 PlayTools / SwordRPC 或啟動 Sunshine：
+
+- **運作原理**：
+  - 實測 Sidecar 送進 PlayCover（UIKit）的原生物理觸控採樣率已達 **~115–120 Hz**（`p50 ≈ 8.4 ms`）。
+  - 遊戲選單／載入（`<= 60 Hz`）維持 **100% 原生 `CADisplayLink` VSync**，不掉幀、不耗資源。
+  - 對局請求 **120 FPS** 時，由高精度計時器以 **120 Hz** 驅動遊戲主迴圈，並於遊戲主 `CAMetalLayer` 關閉 `displaySyncEnabled` 且對 `MTLCommandBuffer.presentDrawable*` 做 **2:1 呈現抽幀**（120 幀算圖與物理、每 2 幀送 1 幀上 60Hz Sidecar 顯示），避免畫布池被 60Hz VSync 阻塞。
+  - 視覺輸出仍受 Sidecar 硬體上限限制為 **60 Hz**，但遊戲內部物理判定、拐彎手感與觸控輸入皆以 **120 FPS / ~120 Hz** 運作。
+- **一鍵安裝與還原**：
+  ```bash
+  # 編譯並安裝（直接從 PlayCover.app 複製原版為基底 re-export，不動遊戲 .app）
+  ./sidecar-120hz/install_sidecar_120hz.sh
+
+  # 一鍵還原回官方原版 PlayTools.framework
+  ./sidecar-120hz/restore_stock_playtools.sh
+  ```
+- **診斷與注意事項**：
+  - 預設完全靜默零 log；若需記錄 `[DISPLAYLINK]` / `[METAL]` 統計（會寫入 `sidecar_120hz.log`），可於啟動環境加上 `SIDECAR_120HZ_LOG=1`。
+  - 此模式會在遊戲進程內攔截 `CADisplayLink` 驅動 120Hz 迴圈，對反作弊較敏感的線上遊戲建議先以測試帳號確認相容性。
 
 ---
 
