@@ -103,7 +103,7 @@
 │   ├── run_sunshine_touch.sh       # 啟動自編譯 Sunshine wrapper
 │   └── test_touch_bridge.py        # 觸控橋雙指發包冒煙測試
 └── sidecar-120hz/
-    ├── sidecar_120hz.m             # Sidecar 雙模 120Hz Re-export 包裝模組（<=60 原生 VSync / 120 抽幀呈現）
+    ├── sidecar_120hz.m             # Sidecar VSync 相位鎖定 120Hz Re-export 包裝模組（<=60 原生 VSync / 120 抽幀呈現）
     ├── install_sidecar_120hz.sh    # 一鍵編譯並安裝 Sidecar 120Hz PlayTools
     └── restore_stock_playtools.sh  # 一鍵從 PlayCover.app 還原官方原版 PlayTools
 ```
@@ -202,15 +202,25 @@ git -C upstream/DeskPad apply "$PWD/patches/deskpad-c3349f0.patch"
 
 ## 替代方案：Sidecar 120Hz 物理／觸控模式（`sidecar-120hz/`）
 
-若現場沒有可鎖定 5GHz Channel 149 的路由器、只能使用 **macOS 原生 Sidecar**（螢幕上限 60Hz），可使用此輕量級 re-export 包裝層，不須重編完整 PlayTools / SwordRPC 或啟動 Sunshine：
+若現場沒有可鎖定 5GHz Channel 149 的路由器、只能使用 **macOS 原生 Sidecar**，可使用此輕量級 re-export 包裝層（不須重編完整 PlayTools / SwordRPC 或啟動 Sunshine）：
 
-- **系統環境說明**：
-  - 本方案於 **Apple Silicon + macOS 27.0.1** 實測確認，Sidecar 已原生支援將多指手指觸控（實測最高 5 指、~115–120 Hz）直通轉發進 PlayCover / UIKit 視窗；若使用較舊版本 macOS 且 Sidecar 不支援手指多點觸控，請改用本倉庫主方案（Sunshine + VoidLink + `RemoteTouchBridge`）。
-- **運作原理**：
-  - 實測 Sidecar 送進 PlayCover（UIKit）的原生物理觸控採樣率已達 **~115–120 Hz**（`p50 ≈ 8.4 ms`）。
-  - 遊戲選單／載入（`<= 60 Hz`）維持 **100% 原生 `CADisplayLink` VSync**，不掉幀、不耗資源。
-  - 對局請求 **120 FPS** 時，由高精度計時器以 **120 Hz** 驅動遊戲主迴圈，並於遊戲主 `CAMetalLayer` 關閉 `displaySyncEnabled` 且對 `MTLCommandBuffer.presentDrawable*` 做 **2:1 呈現抽幀**（120 幀算圖與物理、每 2 幀送 1 幀上 60Hz Sidecar 顯示），避免畫布池被 60Hz VSync 阻塞。
-  - 視覺輸出仍受 Sidecar 硬體上限限制為 **60 Hz**，但遊戲內部物理判定、拐彎手感與觸控輸入皆以 **120 FPS / ~120 Hz** 運作。
+> **定位說明**：Sidecar 模式**不改變** Sidecar 60Hz 的螢幕顯示上限，而是讓支援高幀率 `CADisplayLink` 回呼的遊戲以約 **120 Hz** 更新主迴圈，再透過 **2:1 呈現抽幀**輸出至 60Hz Sidecar；在支援 120 FPS 回呼的 Unity 賽車手遊實測中可改善輸入與轉向反應，但實際物理更新率與畫面流暢度仍依各遊戲引擎實作而定。
+
+- **系統環境與觸控來源說明**：
+  - **Sidecar 原生 ~115–120 Hz 多指觸控是 macOS + iPadOS 原生提供，並非本 wrapper 攔截或提升的結果**（正式版 `sidecar_120hz.m` 刻意不掛載 `UIApplication.sendEvent:` 觸控攔截，以維持最小 Hook 接觸面）。
+  - 於 **Apple Silicon + macOS 27.0.1** 實測確認 Sidecar 原生會直通多指 `UITouch` 進 UIKit 視窗：獨立 Catalyst `UIKit` 測試視窗量測 `touchesMoved` 間隔中位數 **`8.37–8.41 ms`（~119 Hz，`n = 5,731`，`maxFingers = 5`）**；另以臨時對局 log 量測遊戲內 `UITouchPhaseMoved` 為 **`108–122 Hz`（`p50 = 8.18–9.23 ms`）**。若使用較舊版本 macOS 且 Sidecar 不支援手指多點觸控，請改用本倉庫主方案（Sunshine + VoidLink + `RemoteTouchBridge`）。
+- **技術實作與邊界條件**：
+  - **雙模 `CADisplayLink` 與明確幀率條件**：將 `UIScreen` / `NSScreen.maximumFramesPerSecond` 回報為 `120`。當遊戲**明確將目標幀率設為 `<= 60 Hz`** 時直接走系統原生 `CADisplayLink` VSync；若未指定（預設 `0`）或請求 `> 60 Hz`，則將 120Hz 引用計數加一並啟用高幀率驅動（若偵測到目前螢幕原生刷新率已達 `>= ~95 Hz`，例如實體 120Hz 螢幕或 DeskPad，則自動直通不介入）。
+  - **VSync 相位鎖定 120Hz 排程**：不同於自由運行計時器容易相對於 60Hz VSync 漂移產生 judder，120Hz 模式下會保留系統 `CADisplayLink` 於每個真實 60Hz VSync 觸發 **Tick A**，並安排單發高精度計時器於 **`+duration/2`（+8.33 ms）** 中點觸發 **Tick B**（附逾時保護與 `inFlight` 防重入旗標）。
+  - **目標圖層識別與 2:1 呈現抽幀**：僅針對符合「像素面積最大且 `>= 600 × 400`」的遊戲主 `CAMetalLayer` 於 120Hz 模式啟用中關閉 `displaySyncEnabled`（其他小圖層／影片／UI 不強制關閉），並對該主圖層的 `MTLCommandBuffer.presentDrawable*` 做奇／偶幀 2:1 抽幀。注意：**被跳過呈現的偶數幀仍會執行完整 GPU 算圖**（此設計是為釋放 drawable pool 免於在 `nextDrawable` 被 60Hz WindowServer 阻塞，而非節省 GPU 負載）；此外，若遊戲內有特殊自訂離屏或多視窗 Metal 結構，主圖層啟發式識別仍可能需要針對該 App 調整。
+- **對照實測數據（以 `SIDECAR_120HZ_LOG=1` 記錄 3 秒視窗）**：
+
+| 模式 | `DISPLAYLINK` 實測（3 秒） | `METAL nextDrawable` 實測（3 秒） | `nextDrawable` 平均等待 | 呈現 / 跳過 |
+| :--- | :--- | :--- | :--- | :--- |
+| 僅 `displaySync=0`（無 2:1 抽幀） | `180` 幀 / **`60.0 Hz`** (`p50=16.66 ms`, `drops=180`) | `180` 幀 / **`60.0 Hz`** (`p50=16.66 ms`) | 卡在 60Hz 退還間隔 | 全部送顯 |
+| 啟用 2:1 `presentDrawable` 抽幀 | `360` 幀 / **`120.0 Hz`** (`p50=8.31–8.33 ms`, `drops=0`, `repaintAvg=2.45 ms`) | `360` 幀 / **`120.0 Hz`** (`p50=8.27–8.34 ms`) | **`0.01–0.02 ms`** | `180` / `180` |
+
+  > 註：對比組為同一套 120Hz 計時器＋`displaySync=0` 啟用前後之對局 3 秒視窗日誌，顯示 2:1 抽幀確實消除了 `nextDrawable` 被 Sidecar 60Hz 退還節奏卡死的現象；不過因為偶數幀被抽掉，Apple Metal HUD 只看得到送顯次數而可能停止刷新在切換前的舊數值，驗證實際主迴圈頻率請使用 `SIDECAR_120HZ_LOG=1`。
 - **一鍵安裝與還原**：
   ```bash
   # 編譯並安裝（直接從 PlayCover.app 複製原版為基底 re-export，不動遊戲 .app）
@@ -220,7 +230,7 @@ git -C upstream/DeskPad apply "$PWD/patches/deskpad-c3349f0.patch"
   ./sidecar-120hz/restore_stock_playtools.sh
   ```
 - **診斷與注意事項**：
-  - 預設完全靜默零 log；若需記錄 `[DISPLAYLINK]` / `[METAL]` 統計（會寫入 `sidecar_120hz.log`），可於啟動環境加上 `SIDECAR_120HZ_LOG=1`。
+  - 預設完全靜默零 log；若需記錄 `[DISPLAYLINK]` / `[METAL]` 統計（會寫入 `/tmp/sidecar_120hz.log` 或容器 `tmp/sidecar_120hz.log`），可於啟動環境加上 `SIDECAR_120HZ_LOG=1`。
   - 此模式會在遊戲進程內攔截 `CADisplayLink` 驅動 120Hz 迴圈，對反作弊較敏感的線上遊戲建議先以測試帳號確認相容性。
 
 ---
