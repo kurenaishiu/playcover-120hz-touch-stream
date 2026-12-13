@@ -24,3 +24,8 @@ This repository distributes patches, helper tools, and integration scripts built
 
 ## 4. Original Utilities (`tools/` and `scripts/`)
 - `tools/awdl_guard.c` and scripts in `scripts/` are licensed under GPL-3.0 (see `LICENSE`).
+
+## 5. Sidecar 120Hz Wrapper (`sidecar-120hz/`)
+- **License**: GNU General Public License v3.0 (GPL-3.0) (see `LICENSE`).
+- **Source**: `sidecar-120hz/sidecar_120hz.m`, `sidecar-120hz/install_sidecar_120hz.sh`, and `sidecar-120hz/restore_stock_playtools.sh` are original repository files.
+- **Note on PlayTools**: `install_sidecar_120hz.sh` compiles `sidecar_120hz.m` as a thin dynamic re-exporting wrapper against the user's locally installed stock `PlayTools.framework` (located inside `/Applications/PlayCover.app`); no PlayTools binaries are redistributed by this repository.
