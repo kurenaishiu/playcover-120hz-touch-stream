@@ -527,16 +527,17 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     BOOL primary = isPrimaryMetalLayer(layerSelf);
     os_unfair_lock_lock(&st->_lock);
     BOOL is60HzScreen = st->_is60HzScreen;
+    BOOL forcedOff = st->_displaySyncForcedOff;
     os_unfair_lock_unlock(&st->_lock);
 
     BOOL wantBypass = (primary && is60HzScreen && isAny120LinkActivelyTicking());
-    if (primary) {
+    if (primary || forcedOff) {
         syncDisplaySyncForLayer(layerSelf, st, wantBypass);
     }
 
     double t0 = gLoggingEnabled ? CACurrentMediaTime() : 0.0;
     id drawable = gOrigMetalNextDrawable ? ((id (*)(id, SEL))gOrigMetalNextDrawable)(self, _cmd) : nil;
-    double now = gLoggingEnabled ? CACurrentMediaTime() : 0.0;
+    double now = (wantBypass || gLoggingEnabled) ? CACurrentMediaTime() : 0.0;
 
     if (drawable) {
         installCommandBufferHooksOnce(layerSelf);
@@ -590,6 +591,7 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     __weak CADisplayLink *_link;
     NSInteger _preferredFPS;
     CAFrameRateRange _preferredRange;
+    BOOL _lastSetWasRange;
     NSInteger _frameInterval;
     BOOL _paused;
     BOOL _active120;
@@ -608,10 +610,17 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
 - (instancetype)initWithTarget:(id)target selector:(SEL)sel;
 - (void)onRealDisplayLink:(CADisplayLink *)link;
 - (void)setActive120Locked:(BOOL)want120;
-- (void)cancelMidpointTimerLocked;
+- (CFRunLoopTimerRef)takeMidpointTimerLocked;
 - (double)computeEffectiveHzLocked;
 - (void)invokeUserTargetWithLink:(CADisplayLink *)link;
 @end
+
+static inline void disposeMidpointTimer(CFRunLoopTimerRef timer) {
+    if (timer) {
+        CFRunLoopTimerInvalidate(timer);
+        CFRelease(timer);
+    }
+}
 
 static IMP gOrigDL_preferredFPS = NULL;
 static IMP gOrigDL_setPreferredFPS = NULL;
@@ -631,10 +640,10 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     SidecarDLState *state = (__bridge SidecarDLState *)info;
     if (!state) return;
 
+    CFRunLoopTimerRef timerToDispose = NULL;
     os_unfair_lock_lock(&state->_lock);
     if (state->_midpointTimer == timer) {
-        CFRunLoopTimerInvalidate(timer);
-        CFRelease(state->_midpointTimer);
+        timerToDispose = state->_midpointTimer;
         state->_midpointTimer = NULL;
     }
     BOOL stillActive = (!atomic_load(&state->_invalidated) && !state->_paused && state->_active120);
@@ -642,6 +651,8 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     CFTimeInterval tickBHalf = state->_pendingTickBHalfDur;
     CFTimeInterval tickBDeadline = state->_pendingTickBDeadline;
     os_unfair_lock_unlock(&state->_lock);
+
+    disposeMidpointTimer(timerToDispose);
 
     CADisplayLink *link = state->_link;
     double now = CACurrentMediaTime();
@@ -684,6 +695,7 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
         _userSelector = sel;
         _preferredFPS = 0;
         _preferredRange = CAFrameRateRangeDefault;
+        _lastSetWasRange = NO;
         _frameInterval = 1;
         _paused = NO;
         _active120 = NO;
@@ -704,13 +716,14 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
 
 - (void)dealloc {
     os_unfair_lock_lock(&_lock);
-    [self cancelMidpointTimerLocked];
+    CFRunLoopTimerRef oldTimer = [self takeMidpointTimerLocked];
     if (_active120) {
         _active120 = NO;
         atomic_fetch_sub(&gActive120LinkCount, 1);
     }
     _userTarget = nil;
     os_unfair_lock_unlock(&_lock);
+    disposeMidpointTimer(oldTimer);
 }
 
 - (void)setActive120Locked:(BOOL)want120 {
@@ -723,12 +736,10 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     }
 }
 
-- (void)cancelMidpointTimerLocked {
-    if (_midpointTimer) {
-        CFRunLoopTimerInvalidate(_midpointTimer);
-        CFRelease(_midpointTimer);
-        _midpointTimer = NULL;
-    }
+- (CFRunLoopTimerRef)takeMidpointTimerLocked {
+    CFRunLoopTimerRef oldTimer = _midpointTimer;
+    _midpointTimer = NULL;
+    return oldTimer;
 }
 
 - (double)computeEffectiveHzLocked {
@@ -790,12 +801,14 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     double effDur = (realDur >= 0.014 && realDur <= 0.020) ? realDur : (1.0 / 60.0);
 
     os_unfair_lock_lock(&_lock);
-    [self cancelMidpointTimerLocked];
+    CFRunLoopTimerRef oldTimer = [self takeMidpointTimerLocked];
     double effHz = [self computeEffectiveHzLocked];
     BOOL paused = _paused;
     BOOL run120 = (!atomic_load(&_invalidated) && !paused && effHz > 60.0 && is60HzDisplay);
     [self setActive120Locked:run120];
     os_unfair_lock_unlock(&_lock);
+
+    disposeMidpointTimer(oldTimer);
 
     if (paused) return;
 
@@ -874,7 +887,7 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
 
 @end
 
-static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *state, double effHz, NSInteger reqFPS, CAFrameRateRange reqRange) {
+static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *state, double effHz, NSInteger reqFPS, CAFrameRateRange reqRange, BOOL useRange) {
     if (gLoggingEnabled) {
         os_unfair_lock_lock(&state->_lock);
         double prevHz = state->_currentHz;
@@ -893,11 +906,14 @@ static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *stat
 
     tDLHookDepth++;
     if (effHz <= 60.0) {
-        if (gOrigDL_setPreferredFPS) {
-            ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), reqFPS);
-        }
-        if (gOrigDL_setPreferredRange) {
-            ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), reqRange);
+        if (useRange) {
+            if (gOrigDL_setPreferredRange) {
+                ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), reqRange);
+            }
+        } else {
+            if (gOrigDL_setPreferredFPS) {
+                ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), reqFPS);
+            }
         }
     } else {
         if (gOrigDL_setPreferredFPS) {
@@ -929,17 +945,20 @@ static void swizzled_DL_setPreferredFPS(id self, SEL _cmd, NSInteger fps) {
         if (gOrigDL_setPreferredFPS) ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(self, _cmd, fps);
         return;
     }
+    CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_preferredFPS = fps;
+    st->_lastSetWasRange = NO;
     double effHz = [st computeEffectiveHzLocked];
     CAFrameRateRange reqRange = st->_preferredRange;
     if (effHz <= 60.0) {
         [st setActive120Locked:NO];
-        [st cancelMidpointTimerLocked];
+        oldTimer = [st takeMidpointTimerLocked];
     }
     os_unfair_lock_unlock(&st->_lock);
+    disposeMidpointTimer(oldTimer);
 
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, fps, reqRange);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, fps, reqRange, NO);
 }
 
 static CAFrameRateRange swizzled_DL_preferredRange(id self, SEL _cmd) {
@@ -959,17 +978,20 @@ static void swizzled_DL_setPreferredRange(id self, SEL _cmd, CAFrameRateRange ra
         if (gOrigDL_setPreferredRange) ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(self, _cmd, range);
         return;
     }
+    CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_preferredRange = range;
+    st->_lastSetWasRange = YES;
     double effHz = [st computeEffectiveHzLocked];
     NSInteger reqFPS = st->_preferredFPS;
     if (effHz <= 60.0) {
         [st setActive120Locked:NO];
-        [st cancelMidpointTimerLocked];
+        oldTimer = [st takeMidpointTimerLocked];
     }
     os_unfair_lock_unlock(&st->_lock);
+    disposeMidpointTimer(oldTimer);
 
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, range);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, range, YES);
 }
 
 static NSInteger swizzled_DL_frameInterval(id self, SEL _cmd) {
@@ -990,35 +1012,40 @@ static void swizzled_DL_setFrameInterval(id self, SEL _cmd, NSInteger frameInter
         return;
     }
     NSInteger clamped = frameInterval > 0 ? frameInterval : 1;
+    CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_frameInterval = clamped;
     double effHz = [st computeEffectiveHzLocked];
     NSInteger reqFPS = st->_preferredFPS;
     CAFrameRateRange reqRange = st->_preferredRange;
+    BOOL useRange = st->_lastSetWasRange;
     if (effHz <= 60.0) {
         [st setActive120Locked:NO];
-        [st cancelMidpointTimerLocked];
+        oldTimer = [st takeMidpointTimerLocked];
     }
     os_unfair_lock_unlock(&st->_lock);
+    disposeMidpointTimer(oldTimer);
 
     if (gOrigDL_setFrameInterval) {
         tDLHookDepth++;
         ((void (*)(id, SEL, NSInteger))gOrigDL_setFrameInterval)(self, _cmd, effHz > 60.0 ? 1 : clamped);
         tDLHookDepth--;
     }
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, reqRange);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, reqRange, useRange);
 }
 
 static void swizzled_DL_setPaused(id self, SEL _cmd, BOOL paused) {
     SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
     if (st) {
+        CFRunLoopTimerRef oldTimer = NULL;
         os_unfair_lock_lock(&st->_lock);
         st->_paused = paused;
         if (paused) {
             [st setActive120Locked:NO];
-            [st cancelMidpointTimerLocked];
+            oldTimer = [st takeMidpointTimerLocked];
         }
         os_unfair_lock_unlock(&st->_lock);
+        disposeMidpointTimer(oldTimer);
     }
     if (gOrigDL_setPaused) {
         tDLHookDepth++;
@@ -1033,10 +1060,11 @@ static void swizzled_DL_invalidate(id self, SEL _cmd) {
         bool already = atomic_exchange(&st->_invalidated, true);
         if (!already) {
             os_unfair_lock_lock(&st->_lock);
-            [st cancelMidpointTimerLocked];
+            CFRunLoopTimerRef oldTimer = [st takeMidpointTimerLocked];
             [st setActive120Locked:NO];
             st->_userTarget = nil;
             os_unfair_lock_unlock(&st->_lock);
+            disposeMidpointTimer(oldTimer);
         }
     }
     if (gOrigDL_invalidate) {
