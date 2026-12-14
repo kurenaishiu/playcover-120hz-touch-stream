@@ -74,10 +74,10 @@ cd playcover-120hz-touch-stream
    - **僅於目標幀率 `> 60 Hz`（或未設定 `preferredFramesPerSecond` / `preferredFrameRateRange`）且該 `CADisplayLink` 目前在 ~60Hz 螢幕（週期 `14–20 ms`）實際執行時**，維持原生 60Hz VSync 觸發 **Tick A**，動態量測 macOS `CADisplayLink.timestamp` 至主執行緒喚醒的基底延遲偏移（`baseOffset`），並在當下執行緒的 `CFRunLoop`（`kCFRunLoopCommonModes`）排入容忍度為 `0`（`CFRunLoopTimerSetTolerance(timer, 0)`）的單發 **`CFRunLoopTimer`**，於 **`link.timestamp + baseOffset + realDur / 2`** 觸發 **Tick B**（附 `0.85 × realDur` 超時防重疊保護與 `inFlight` 互斥保護）。
    - 當遊戲**明確將幀率設為 `<= 60 Hz`**（包含以舊版 `frameInterval` 指定 30 FPS 的大廳場景，自動換算回 `preferredFramesPerSecond` 並將底層 `frameInterval` 維持 `1`，避免在 60Hz 顯示器上被誤除以倍數掉成 15 FPS），或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
    - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，並排除背景監控型 SDK（如 `*FrameMonitor*`），避免誤攔 `WebKit`、`UIKit` 或遙測監控 `CADisplayLink` 幹擾主迴圈；同時針對多 link 同週期觸發做 VSync 時槽去重，確保 `gVSyncEpoch` 每個 60Hz 週期只推進一格。
-3. **主 `CAMetalLayer` 狀態切換與 VSync Epoch 2:1 抽幀**：
-   - 於主執行緒檢查圖層所屬 `UIView` / `UIWindow` 可見性與螢幕原生刷新率，僅針對目前可見的主遊戲 `CAMetalLayer`（尺寸 `>= 600 × 400`，避免被同尺寸隱藏疊層搶佔）進行處理。
-   - **狀態切換式 `displaySyncEnabled` 控制**：僅在進入與離開 120Hz 模式時切換一次 `displaySyncEnabled`（進入時記錄遊戲原本設定再設為 `NO`，離開時還原遊戲原本設定），不在每幀 `nextDrawable` 強制覆寫。
-   - **VSync Epoch 畫布標記**：於 `nextDrawable` 取得 `CAMetalDrawable` 時比對由 Tick A 遞增的全域 `gVSyncEpoch` 與最小間隔（`>= 10.5 ms`，超時補底 `22 ms`），將「呈現／跳過」標籤直接貼在該 `drawable` 上，再由透過執行期 `MTLCommandBuffer` 類別掃描掛載的 `presentDrawable*` 讀取標籤執行 2:1 抽幀（即使中間偶發掉幀或出現額外 command buffer，下一 VSync 週期亦會自動校正，不造成永久奇偶反轉）。
+3. **主 `CAMetalLayer` 保護與 VSync Epoch 2:1 抽幀（保留硬體 VSync）**：
+   - 於主執行緒檢查圖層所屬 `UIView` / `UIWindow` 可見性與螢幕原生刷新率，僅針對目前可見的主遊戲 `CAMetalLayer`（尺寸 `>= 600 × 400`）進行抽幀管理。
+   - **保留原始 `displaySyncEnabled`（不攔截 `setDisplaySyncEnabled:`）**：維持硬體 60Hz VSync 節奏以保留與原生 60 FPS 同等級的送顯平順度，僅在 120Hz 模式確保 `maximumDrawableCount >= 3`，配合 `presentDrawable` 2:1 抽幀讓被跳過的畫布立即歸還池中，不阻塞 `nextDrawable`。
+   - **VSync Epoch 畫布標記與防連送保護**：於 `nextDrawable` 取得 `CAMetalDrawable` 時比對 Tick A 遞增的 `gVSyncEpoch`、防連送旗標與最小間隔（`>= 13.5 ms`，防餓死保底 `22 ms`），將「呈現／跳過」標籤直接貼在該 `drawable` 上，再由 `MTLCommandBuffer.presentDrawable*` 讀取執行 2:1 抽幀（中間偶發掉幀時下一週期會自動校正，不造成永久奇偶反轉）。
 
 ### 誠實揭露的已知邊界（使用與審查參考）
 
@@ -97,14 +97,17 @@ cd playcover-120hz-touch-stream
 > ```
 > 日誌會輸出至 `/tmp/sidecar_120hz.log`（或遊戲容器內的 `tmp/sidecar_120hz.log`）。
 
-以下對照表採集自**初版自由運行 120Hz 計時器實作（於 VSync 相位鎖定與 VSync Epoch 重構之前）**同一款 120 FPS 賽車遊戲對局內之 3 秒視窗 log，用以驗證「2:1 `presentDrawable` 抽幀是否真的解除 `nextDrawable` 的 60Hz 阻塞」：
+以下對照表採集自同一款 120 FPS Unity 賽車手遊對局內之 3 秒視窗 `SIDECAR_120HZ_LOG=1` 實測紀錄：
 
-| 測試版本（重構前對照實測） | `DISPLAYLINK`（3 秒） | `METAL nextDrawable`（3 秒） | `nextDrawable` 等待 | 呈現 / 跳過 |
+| 測試架構與模式 | `DISPLAYLINK`（3 秒） | `METAL nextDrawable`（3 秒） | `nextDrawable` 等待 | `displaySync` / 呈現與跳過 |
 | :--- | :--- | :--- | :--- | :--- |
-| 僅 `displaySync=0`（無 2:1 抽幀） | `180` 幀 / **`60.0 Hz`**（`p50=16.66 ms`, `drops=180`） | `180` 幀 / **`60.0 Hz`**（`p50=16.66 ms`） | 受限 Sidecar 60Hz 退還間隔 | 全部送顯 |
-| 加上 2:1 `presentDrawable` 抽幀 | `360` 幀 / **`120.0 Hz`**（`p50=8.31–8.33 ms`, `drops=0`, `repaintAvg=2.45 ms`） | `360` 幀 / **`120.0 Hz`**（`p50=8.27–8.34 ms`） | **`0.01–0.02 ms`** | `180` / `180` |
+| 早期基準：僅 `displaySync=0`（無 2:1 抽幀） | `180` 幀 / **`60.0 Hz`**（`p50=16.66 ms`, `drops=180`） | `180` 幀 / **`60.0 Hz`**（`p50=16.66 ms`） | 受限 Sidecar 60Hz 退還間隔 | `0` / 全部送顯 |
+| 原生 60 FPS 模式退場直通（`1920 × 1243`） | `180` 幀 / **`60.0 Hz`**（`p50=16.67 ms`, `drops=0`） | `180` 幀 / **`60.0 Hz`**（`p50=16.53–16.68 ms`） | `avg=0.06–0.09 ms` | **`1`** / `180` 呈現、`0` 跳過 |
+| **現行 Sidecar 120Hz 正式版（`1920 × 1243`）** | `360` 幀 / **`120.0 Hz`**（`p50=8.26–8.34 ms`, `min=7.34 / max=9.32 ms`, `drops=0`） | `360` 幀 / **`120.0 Hz`**（`p50=8.19–8.43 ms`） | **`avg=0.02 ms`**（`max=0.03–0.08 ms`） | **`1`** / **`180` 呈現、`180` 跳過** |
 
-> 註：啟用 2:1 抽幀時，因為一半 `CAMetalDrawable` 未送顯，Apple 內建 **Metal HUD** 計數器可能停在切換前的舊數值不再更新；要驗證實際主迴圈頻率，請直接啟用 `SIDECAR_120HZ_LOG=1` 看 log。
+> **小提醒**：
+> - 啟用 2:1 抽幀時，因為一半 `CAMetalDrawable` 未送顯，Apple 內建 **Metal HUD** 計數器可能停在切換前的舊數值不再更新；要驗證實際主迴圈頻率，請使用上方的 `SIDECAR_120HZ_LOG=1` 指令。
+> - 本版在 Mac 端已維持與原生 60 FPS 同等級的硬體 VSync（`displaySync=1`、每 3 秒精準送顯 `180` 幀），若無線 Sidecar 仍感輕微傳輸抖動，改以 **USB-C 有線連接 Sidecar** 可進一步降低無線傳送微頓。
 
 ---
 

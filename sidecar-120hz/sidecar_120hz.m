@@ -156,9 +156,6 @@ static NSInteger swizzled_NSScreen_maxFPS(id self, SEL _cmd) {
 @interface SidecarMetalLayerState : NSObject {
 @public
     os_unfair_lock _lock;
-    BOOL _hasRecordedDesiredSync;
-    BOOL _gameDesiredDisplaySync;
-    BOOL _displaySyncForcedOff;
     BOOL _is60HzScreen;
     BOOL _isVisibleWindowLayer;
     BOOL _hasCheckedWindow;
@@ -166,6 +163,7 @@ static NSInteger swizzled_NSScreen_maxFPS(id self, SEL _cmd) {
     double _drawableArea;
     uint64_t _lastPresentedEpoch;
     double _lastPresentedTime;
+    BOOL _lastDrawablePresented;
 }
 @end
 
@@ -174,9 +172,6 @@ static NSInteger swizzled_NSScreen_maxFPS(id self, SEL _cmd) {
     self = [super init];
     if (self) {
         _lock = OS_UNFAIR_LOCK_INIT;
-        _hasRecordedDesiredSync = NO;
-        _gameDesiredDisplaySync = YES;
-        _displaySyncForcedOff = NO;
         _is60HzScreen = YES;
         _isVisibleWindowLayer = NO;
         _hasCheckedWindow = NO;
@@ -184,6 +179,7 @@ static NSInteger swizzled_NSScreen_maxFPS(id self, SEL _cmd) {
         _drawableArea = 0.0;
         _lastPresentedEpoch = 0;
         _lastPresentedTime = 0.0;
+        _lastDrawablePresented = NO;
     }
     return self;
 }
@@ -322,75 +318,6 @@ static BOOL isGameDrawable(id drawable) {
     return isPrimaryMetalLayer(layer);
 }
 
-static IMP gOrigMetalSetDisplaySyncEnabled = NULL;
-static void swizzled_Metal_setDisplaySyncEnabled(id self, SEL _cmd, BOOL enabled) {
-    SidecarMetalLayerState *st = getOrCreateMetalLayerState(self);
-    BOOL targetEnabled = enabled;
-    os_unfair_lock_lock(&st->_lock);
-    st->_gameDesiredDisplaySync = enabled;
-    st->_hasRecordedDesiredSync = YES;
-    if (st->_displaySyncForcedOff) {
-        targetEnabled = NO;
-    }
-    os_unfair_lock_unlock(&st->_lock);
-
-    if (gOrigMetalSetDisplaySyncEnabled) {
-        ((void (*)(id, SEL, BOOL))gOrigMetalSetDisplaySyncEnabled)(self, _cmd, targetEnabled);
-    }
-    if (gLoggingEnabled && isPrimaryMetalLayer(self)) {
-        [gStatsLock lock];
-        gLastDisplaySync = targetEnabled ? 1 : 0;
-        [gStatsLock unlock];
-    }
-}
-
-static void syncDisplaySyncForLayer(CAMetalLayer *layer, SidecarMetalLayerState *st, BOOL wantBypass) {
-    SEL setSyncSel = NSSelectorFromString(@"setDisplaySyncEnabled:");
-    SEL getSyncSel = NSSelectorFromString(@"displaySyncEnabled");
-    if (![layer respondsToSelector:setSyncSel]) return;
-
-    os_unfair_lock_lock(&st->_lock);
-    BOOL alreadyForced = st->_displaySyncForcedOff;
-    BOOL needInitialRead = (wantBypass && !alreadyForced && !st->_hasRecordedDesiredSync);
-    BOOL desired = st->_gameDesiredDisplaySync;
-    os_unfair_lock_unlock(&st->_lock);
-
-    if (wantBypass == alreadyForced) return;
-
-    if (needInitialRead && [layer respondsToSelector:getSyncSel]) {
-        BOOL currentSync = ((BOOL (*)(id, SEL))objc_msgSend)(layer, getSyncSel);
-        os_unfair_lock_lock(&st->_lock);
-        if (!st->_hasRecordedDesiredSync) {
-            st->_gameDesiredDisplaySync = currentSync;
-            st->_hasRecordedDesiredSync = YES;
-        }
-        os_unfair_lock_unlock(&st->_lock);
-    }
-
-    BOOL applySync = YES;
-    os_unfair_lock_lock(&st->_lock);
-    if (wantBypass) {
-        st->_displaySyncForcedOff = YES;
-        applySync = NO;
-    } else {
-        st->_displaySyncForcedOff = NO;
-        applySync = st->_hasRecordedDesiredSync ? st->_gameDesiredDisplaySync : desired;
-    }
-    os_unfair_lock_unlock(&st->_lock);
-
-    if (gOrigMetalSetDisplaySyncEnabled) {
-        ((void (*)(id, SEL, BOOL))gOrigMetalSetDisplaySyncEnabled)(layer, setSyncSel, applySync);
-    } else {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, setSyncSel, applySync);
-    }
-
-    if (gLoggingEnabled && isPrimaryMetalLayer(layer)) {
-        [gStatsLock lock];
-        gLastDisplaySync = applySync ? 1 : 0;
-        [gStatsLock unlock];
-    }
-}
-
 // MARK: - MTLCommandBuffer Hook via Runtime Class Discovery
 
 static _Thread_local int tCBHookDepth = 0;
@@ -450,6 +377,10 @@ static NSUInteger hookCommandBufferClassHierarchy(Class cls, CFMutableSetRef hoo
             IMP newIMP = NULL;
             if (name == sPresent) {
                 newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable) {
+                    if (tCBHookDepth > 0) {
+                        ((void (*)(id, SEL, id))origIMP)(selfObj, sPresent, drawable);
+                        return;
+                    }
                     if (!consumeDrawablePresentDecision(drawable)) return;
                     tCBHookDepth++;
                     ((void (*)(id, SEL, id))origIMP)(selfObj, sPresent, drawable);
@@ -457,6 +388,10 @@ static NSUInteger hookCommandBufferClassHierarchy(Class cls, CFMutableSetRef hoo
                 });
             } else if (name == sAfterMin) {
                 newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable, CFTimeInterval duration) {
+                    if (tCBHookDepth > 0) {
+                        ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(selfObj, sAfterMin, drawable, duration);
+                        return;
+                    }
                     BOOL tagged = (drawable && objc_getAssociatedObject(drawable, kDrawableDecisionKey) != nil);
                     if (!consumeDrawablePresentDecision(drawable)) return;
                     tCBHookDepth++;
@@ -469,6 +404,10 @@ static NSUInteger hookCommandBufferClassHierarchy(Class cls, CFMutableSetRef hoo
                 });
             } else if (name == sAtTime) {
                 newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable, CFTimeInterval presentationTime) {
+                    if (tCBHookDepth > 0) {
+                        ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(selfObj, sAtTime, drawable, presentationTime);
+                        return;
+                    }
                     BOOL tagged = (drawable && objc_getAssociatedObject(drawable, kDrawableDecisionKey) != nil);
                     if (!consumeDrawablePresentDecision(drawable)) return;
                     tCBHookDepth++;
@@ -540,12 +479,20 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     BOOL primary = isPrimaryMetalLayer(layerSelf);
     os_unfair_lock_lock(&st->_lock);
     BOOL is60HzScreen = st->_is60HzScreen;
-    BOOL forcedOff = st->_displaySyncForcedOff;
     os_unfair_lock_unlock(&st->_lock);
 
     BOOL wantBypass = (primary && is60HzScreen && isAny120LinkActivelyTicking());
-    if (primary || forcedOff) {
-        syncDisplaySyncForLayer(layerSelf, st, wantBypass);
+    if (wantBypass && layerSelf.maximumDrawableCount < 3) {
+        layerSelf.maximumDrawableCount = 3;
+    }
+    if (gLoggingEnabled && primary) {
+        SEL getSyncSel = NSSelectorFromString(@"displaySyncEnabled");
+        if ([layerSelf respondsToSelector:getSyncSel]) {
+            BOOL curSync = ((BOOL (*)(id, SEL))objc_msgSend)(layerSelf, getSyncSel);
+            [gStatsLock lock];
+            gLastDisplaySync = curSync ? 1 : 0;
+            [gStatsLock unlock];
+        }
     }
 
     double t0 = gLoggingEnabled ? CACurrentMediaTime() : 0.0;
@@ -561,18 +508,23 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
             os_unfair_lock_lock(&st->_lock);
             double dt = now - st->_lastPresentedTime;
             if (st->_lastPresentedTime == 0.0 ||
-                (epoch != st->_lastPresentedEpoch && dt >= 0.0105) ||
+                (!st->_lastDrawablePresented && epoch != st->_lastPresentedEpoch && dt >= 0.0135) ||
                 dt >= 0.022) {
                 doPresent = YES;
                 st->_lastPresentedEpoch = epoch;
                 st->_lastPresentedTime = now;
             }
+            st->_lastDrawablePresented = doPresent;
             os_unfair_lock_unlock(&st->_lock);
 
             objc_setAssociatedObject(drawable, kDrawableDecisionKey,
                                      doPresent ? gTagPresent : gTagSkip,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         } else {
+            os_unfair_lock_lock(&st->_lock);
+            st->_lastDrawablePresented = NO;
+            st->_lastPresentedTime = 0.0;
+            os_unfair_lock_unlock(&st->_lock);
             objc_setAssociatedObject(drawable, kDrawableDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
@@ -1332,10 +1284,8 @@ static void sidecar_120hz_init(void) {
         gOrigNSScreenMaxFPS = replaceInstanceMethod(nsScreenCls, @selector(maximumFramesPerSecond), (IMP)swizzled_NSScreen_maxFPS);
     }
 
-    // 2. Targeted CAMetalLayer VSync bypass & epoch tagging
+    // 2. Targeted CAMetalLayer 2:1 epoch tagging (hardware displaySyncEnabled preserved untouched)
     Class metalLayerCls = [CAMetalLayer class];
-    SEL setSyncSel = NSSelectorFromString(@"setDisplaySyncEnabled:");
-    gOrigMetalSetDisplaySyncEnabled = replaceInstanceMethod(metalLayerCls, setSyncSel, (IMP)swizzled_Metal_setDisplaySyncEnabled);
     gOrigMetalNextDrawable = replaceInstanceMethod(metalLayerCls, @selector(nextDrawable), (IMP)swizzled_Metal_nextDrawable);
 
     // 3. Real CADisplayLink + CFRunLoopTimer midpoint hooks
@@ -1343,10 +1293,9 @@ static void sidecar_120hz_init(void) {
     gOrigUIScreenDisplayLinkCreate = replaceInstanceMethod([UIScreen class], @selector(displayLinkWithTarget:selector:), (IMP)swizzled_UIScreen_displayLinkCreate);
 
     if (gLoggingEnabled) {
-        writeLog([NSString stringWithFormat:@"Hooks: UIScreen.maxFPS=%s NSScreen.maxFPS=%s Metal=%s/%s DL=%s/%s",
+        writeLog([NSString stringWithFormat:@"Hooks: UIScreen.maxFPS=%s NSScreen.maxFPS=%s Metal.nextDrawable=%s DL=%s/%s",
                   gOrigUIScreenMaxFPS ? "OK" : "NO",
                   gOrigNSScreenMaxFPS ? "OK" : "NO",
-                  gOrigMetalSetDisplaySyncEnabled ? "OK" : "NO",
                   gOrigMetalNextDrawable ? "OK" : "NO",
                   gOrigCADisplayLinkCreate ? "OK" : "NO",
                   gOrigUIScreenDisplayLinkCreate ? "OK" : "NO"]);
