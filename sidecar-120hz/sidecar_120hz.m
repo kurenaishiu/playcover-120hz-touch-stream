@@ -24,6 +24,8 @@ static atomic_uint_fast64_t gSkippedPresentCount = 0;
 static atomic_int gActive120LinkCount = 0;
 static atomic_uint_fast64_t gVSyncEpoch = 0;
 static atomic_uint_fast64_t gLast120TickBits = 0;
+static os_unfair_lock gEpochLock = OS_UNFAIR_LOCK_INIT;
+static double gLastEpochAdvanceTime = 0.0;
 
 static os_unfair_lock gLayerLock = OS_UNFAIR_LOCK_INIT;
 __weak static CAMetalLayer *gGameMetalLayer = nil;
@@ -39,6 +41,7 @@ static NSUInteger gRepaintCount = 0;
 static CGSize gLastDrawableSize = {0, 0};
 static int gLastDisplaySync = -1;
 static double gLastEffectiveHz = 0.0;
+static double gLastBaseOffsetMs = 0.0;
 static NSMutableSet<NSString *> *gActiveTargets = nil;
 
 static const void * const kDLStateKey = &kDLStateKey;
@@ -70,6 +73,16 @@ static inline BOOL isAny120LinkActivelyTicking(void) {
     double lastTick = bitsToDouble(atomic_load(&gLast120TickBits));
     if (lastTick <= 0.0) return NO;
     return (CACurrentMediaTime() - lastTick) < 0.25;
+}
+
+static inline void advanceVSyncEpochIfNeeded(double nowA, double effDur) {
+    os_unfair_lock_lock(&gEpochLock);
+    if ((nowA - gLastEpochAdvanceTime) >= (effDur * 0.5)) {
+        gLastEpochAdvanceTime = nowA;
+        atomic_fetch_add(&gVSyncEpoch, 1);
+    }
+    os_unfair_lock_unlock(&gEpochLock);
+    atomic_store(&gLast120TickBits, doubleToBits(nowA));
 }
 
 static void writeLog(NSString *line) {
@@ -583,6 +596,13 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
 
 // MARK: - Real CADisplayLink + Associated SidecarDLState + CFRunLoopTimer Midpoint
 
+typedef NS_ENUM(NSInteger, SidecarRateSource) {
+    SidecarRateSourceNone = 0,
+    SidecarRateSourceFPS,
+    SidecarRateSourceRange,
+    SidecarRateSourceFrameInterval,
+};
+
 @interface SidecarDLState : NSObject {
 @public
     os_unfair_lock _lock;
@@ -591,10 +611,12 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     __weak CADisplayLink *_link;
     NSInteger _preferredFPS;
     CAFrameRateRange _preferredRange;
-    BOOL _lastSetWasRange;
+    SidecarRateSource _rateSource;
     NSInteger _frameInterval;
     BOOL _paused;
     BOOL _active120;
+    BOOL _hasBaseOffset;
+    double _baseOffset;
     BOOL _inSyntheticTick;
     CFTimeInterval _syntheticTimestamp;
     CFTimeInterval _syntheticDuration;
@@ -695,10 +717,12 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
         _userSelector = sel;
         _preferredFPS = 0;
         _preferredRange = CAFrameRateRangeDefault;
-        _lastSetWasRange = NO;
+        _rateSource = SidecarRateSourceNone;
         _frameInterval = 1;
         _paused = NO;
         _active120 = NO;
+        _hasBaseOffset = NO;
+        _baseOffset = 0.0;
         _inSyntheticTick = NO;
         _syntheticTimestamp = CACurrentMediaTime();
         _syntheticDuration = 1.0 / 120.0;
@@ -760,17 +784,33 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
 
 - (double)computeEffectiveHzLocked {
     double hz = 0.0;
-    if (_lastSetWasRange) {
-        hz = [self computeEffectiveHzFromRangeLocked];
-        if (hz <= 0.0 && _preferredFPS > 0) {
-            hz = (double)_preferredFPS;
-        }
-    } else {
-        if (_preferredFPS > 0) {
-            hz = (double)_preferredFPS;
-        } else {
+    switch (_rateSource) {
+        case SidecarRateSourceFrameInterval:
+            if (_frameInterval > 1) {
+                hz = 120.0 / (double)_frameInterval;
+            }
+            break;
+        case SidecarRateSourceRange:
             hz = [self computeEffectiveHzFromRangeLocked];
-        }
+            if (hz <= 0.0 && _preferredFPS > 0) {
+                hz = (double)_preferredFPS;
+            }
+            break;
+        case SidecarRateSourceFPS:
+            if (_preferredFPS > 0) {
+                hz = (double)_preferredFPS;
+            } else {
+                hz = [self computeEffectiveHzFromRangeLocked];
+            }
+            break;
+        case SidecarRateSourceNone:
+        default:
+            if (_preferredFPS > 0) {
+                hz = (double)_preferredFPS;
+            } else {
+                hz = [self computeEffectiveHzFromRangeLocked];
+            }
+            break;
     }
     if (hz <= 0.0) {
         hz = (_frameInterval > 1) ? (120.0 / (double)_frameInterval) : 120.0;
@@ -810,8 +850,9 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
 - (void)onRealDisplayLink:(CADisplayLink *)link {
     if (atomic_load(&_invalidated)) return;
 
+    double nowA = CACurrentMediaTime();
     double realDur = gOrigDL_duration ? ((CFTimeInterval (*)(id, SEL))gOrigDL_duration)(link, @selector(duration)) : (1.0 / 60.0);
-    double realTs = gOrigDL_timestamp ? ((CFTimeInterval (*)(id, SEL))gOrigDL_timestamp)(link, @selector(timestamp)) : CACurrentMediaTime();
+    double realTs = gOrigDL_timestamp ? ((CFTimeInterval (*)(id, SEL))gOrigDL_timestamp)(link, @selector(timestamp)) : nowA;
 
     BOOL is60HzDisplay = (realDur <= 0.001) ? YES : (realDur >= 0.014 && realDur <= 0.020);
     double effDur = (realDur >= 0.014 && realDur <= 0.020) ? realDur : (1.0 / 60.0);
@@ -822,6 +863,18 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     BOOL paused = _paused;
     BOOL run120 = (!atomic_load(&_invalidated) && !paused && effHz > 60.0 && is60HzDisplay);
     [self setActive120Locked:run120];
+    double rawOffset = nowA - realTs;
+    if (rawOffset >= 0.0 && rawOffset < (effDur * 0.75)) {
+        if (!_hasBaseOffset) {
+            _baseOffset = rawOffset;
+            _hasBaseOffset = YES;
+        } else if (rawOffset < _baseOffset) {
+            _baseOffset += (rawOffset - _baseOffset) * 0.25;
+        } else {
+            _baseOffset += (rawOffset - _baseOffset) * 0.01;
+        }
+    }
+    double baseOffset = _hasBaseOffset ? _baseOffset : 0.0;
     os_unfair_lock_unlock(&_lock);
 
     disposeMidpointTimer(oldTimer);
@@ -831,23 +884,22 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     if (gLoggingEnabled) {
         [gStatsLock lock];
         gLastEffectiveHz = effHz;
+        gLastBaseOffsetMs = baseOffset * 1000.0;
         [gStatsLock unlock];
     }
 
     if (!run120) {
         if (gLoggingEnabled) {
-            double logNow = CACurrentMediaTime();
             [gStatsLock lock];
-            [gDisplayLinkTs addObject:@(logNow)];
+            [gDisplayLinkTs addObject:@(nowA)];
             [gStatsLock unlock];
         }
         [self invokeUserTargetWithLink:link];
         return;
     }
 
-    // Phase-locked 120Hz on 60Hz display: Tick A at VSync, Tick B via CFRunLoopTimer at realTs + halfDur
-    atomic_fetch_add(&gVSyncEpoch, 1);
-    atomic_store(&gLast120TickBits, doubleToBits(CACurrentMediaTime()));
+    // Phase-locked 120Hz on 60Hz display: Tick A on VSync, Tick B at realTs + baseOffset + halfDur
+    advanceVSyncEpochIfNeeded(nowA, effDur);
 
     double halfDur = effDur * 0.5;
     bool expectedA = false;
@@ -857,9 +909,8 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
         _syntheticTargetTimestamp = realTs + halfDur;
         _inSyntheticTick = YES;
         if (gLoggingEnabled) {
-            double logNowA = CACurrentMediaTime();
             [gStatsLock lock];
-            [gDisplayLinkTs addObject:@(logNowA)];
+            [gDisplayLinkTs addObject:@(nowA)];
             [gStatsLock unlock];
         }
         [self invokeUserTargetWithLink:link];
@@ -870,9 +921,10 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     }
 
     double nowAfterA = CACurrentMediaTime();
-    double targetMediaTime = realTs + halfDur;
-    double delaySec = targetMediaTime - nowAfterA;
-    double deadline = realTs + effDur * 0.85;
+    double anchorA = realTs + baseOffset;
+    double targetFireMedia = anchorA + halfDur;
+    double delaySec = targetFireMedia - nowAfterA;
+    double deadline = anchorA + effDur * 0.85;
     if (delaySec <= 0.0005 || nowAfterA >= deadline) {
         return;
     }
@@ -883,7 +935,7 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
         return;
     }
 
-    _pendingTickBTimestamp = targetMediaTime;
+    _pendingTickBTimestamp = realTs + halfDur;
     _pendingTickBHalfDur = halfDur;
     _pendingTickBDeadline = deadline;
 
@@ -901,7 +953,7 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
 
 @end
 
-static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *state, double effHz, NSInteger reqFPS, CAFrameRateRange reqRange, BOOL useRange) {
+static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *state, double effHz, NSInteger reqFPS, CAFrameRateRange reqRange, SidecarRateSource rateSource) {
     if (gLoggingEnabled) {
         os_unfair_lock_lock(&state->_lock);
         double prevHz = state->_currentHz;
@@ -920,12 +972,19 @@ static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *stat
 
     tDLHookDepth++;
     if (effHz <= 60.0) {
-        if (useRange) {
+        if (rateSource == SidecarRateSourceRange) {
             if (gOrigDL_setPreferredFPS) {
                 ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), 0);
             }
             if (gOrigDL_setPreferredRange) {
                 ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), reqRange);
+            }
+        } else if (rateSource == SidecarRateSourceFrameInterval) {
+            if (gOrigDL_setPreferredRange) {
+                ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), CAFrameRateRangeDefault);
+            }
+            if (gOrigDL_setPreferredFPS) {
+                ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), (NSInteger)llround(effHz));
             }
         } else {
             if (gOrigDL_setPreferredRange) {
@@ -968,7 +1027,7 @@ static void swizzled_DL_setPreferredFPS(id self, SEL _cmd, NSInteger fps) {
     CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_preferredFPS = fps;
-    st->_lastSetWasRange = NO;
+    st->_rateSource = SidecarRateSourceFPS;
     double effHz = [st computeEffectiveHzLocked];
     CAFrameRateRange reqRange = st->_preferredRange;
     if (effHz <= 60.0) {
@@ -978,7 +1037,7 @@ static void swizzled_DL_setPreferredFPS(id self, SEL _cmd, NSInteger fps) {
     os_unfair_lock_unlock(&st->_lock);
     disposeMidpointTimer(oldTimer);
 
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, fps, reqRange, NO);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, fps, reqRange, SidecarRateSourceFPS);
 }
 
 static CAFrameRateRange swizzled_DL_preferredRange(id self, SEL _cmd) {
@@ -1001,7 +1060,7 @@ static void swizzled_DL_setPreferredRange(id self, SEL _cmd, CAFrameRateRange ra
     CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_preferredRange = range;
-    st->_lastSetWasRange = YES;
+    st->_rateSource = SidecarRateSourceRange;
     double effHz = [st computeEffectiveHzLocked];
     NSInteger reqFPS = st->_preferredFPS;
     if (effHz <= 60.0) {
@@ -1011,7 +1070,7 @@ static void swizzled_DL_setPreferredRange(id self, SEL _cmd, CAFrameRateRange ra
     os_unfair_lock_unlock(&st->_lock);
     disposeMidpointTimer(oldTimer);
 
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, range, YES);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, range, SidecarRateSourceRange);
 }
 
 static NSInteger swizzled_DL_frameInterval(id self, SEL _cmd) {
@@ -1035,10 +1094,10 @@ static void swizzled_DL_setFrameInterval(id self, SEL _cmd, NSInteger frameInter
     CFRunLoopTimerRef oldTimer = NULL;
     os_unfair_lock_lock(&st->_lock);
     st->_frameInterval = clamped;
+    st->_rateSource = SidecarRateSourceFrameInterval;
     double effHz = [st computeEffectiveHzLocked];
     NSInteger reqFPS = st->_preferredFPS;
     CAFrameRateRange reqRange = st->_preferredRange;
-    BOOL useRange = st->_lastSetWasRange;
     if (effHz <= 60.0) {
         [st setActive120Locked:NO];
         oldTimer = [st takeMidpointTimerLocked];
@@ -1048,10 +1107,10 @@ static void swizzled_DL_setFrameInterval(id self, SEL _cmd, NSInteger frameInter
 
     if (gOrigDL_setFrameInterval) {
         tDLHookDepth++;
-        ((void (*)(id, SEL, NSInteger))gOrigDL_setFrameInterval)(self, _cmd, effHz > 60.0 ? 1 : clamped);
+        ((void (*)(id, SEL, NSInteger))gOrigDL_setFrameInterval)(self, _cmd, 1);
         tDLHookDepth--;
     }
-    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, reqRange, useRange);
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, reqRange, SidecarRateSourceFrameInterval);
 }
 
 static void swizzled_DL_setPaused(id self, SEL _cmd, BOOL paused) {
@@ -1158,8 +1217,13 @@ static BOOL shouldWrapTarget(id target, NSString **outBundlePath) {
     NSString *targetPath = targetBundle.bundlePath ?: @"<nil>";
     NSString *mainPath = [NSBundle mainBundle].bundlePath ?: @"";
     if (outBundlePath) *outBundlePath = targetPath;
-    if (mainPath.length == 0) return NO;
-    return [targetPath hasPrefix:mainPath];
+    if (mainPath.length == 0 || ![targetPath hasPrefix:mainPath]) return NO;
+
+    NSString *clsName = NSStringFromClass([target class]);
+    if ([clsName containsString:@"FrameMonitor"] || [clsName hasPrefix:@"RMThread"]) {
+        return NO;
+    }
+    return YES;
 }
 
 static IMP gOrigCADisplayLinkCreate = NULL;
@@ -1308,14 +1372,15 @@ static void sidecar_120hz_init(void) {
             CGSize dSize = gLastDrawableSize;
             int syncState = gLastDisplaySync;
             double effHz = gLastEffectiveHz;
+            double baseOffMs = gLastBaseOffsetMs;
             NSString *targetsStr = gActiveTargets.count > 0 ? [[gActiveTargets allObjects] componentsJoinedByString:@","] : @"none";
             [gStatsLock unlock];
 
             if (dlCopy.count > 0 || mtCopy.count > 0) {
                 NSString *dlStr = computeWindowStats(@"[DISPLAYLINK]", dlCopy);
                 NSString *mtStr = computeWindowStats(@"[METAL]", mtCopy);
-                writeLog([NSString stringWithFormat:@"%@ effHz=%.0f active120=%d drops=%llu repaintAvg=%.2fms repaintMax=%.2fms targets=[%@]",
-                          dlStr, effHz, atomic_load(&gActive120LinkCount), drops, repAvg, repMax, targetsStr]);
+                writeLog([NSString stringWithFormat:@"%@ effHz=%.0f baseOff=%.2fms active120=%d drops=%llu repaintAvg=%.2fms repaintMax=%.2fms targets=[%@]",
+                          dlStr, effHz, baseOffMs, atomic_load(&gActive120LinkCount), drops, repAvg, repMax, targetsStr]);
                 writeLog([NSString stringWithFormat:@"%@ drawable=%.0fx%.0f displaySync=%d nextWaitAvg=%.2fms nextWaitMax=%.2fms presented=%llu skipped=%llu",
                           mtStr, dSize.width, dSize.height, syncState, waitAvg, waitMax, presented, skipped]);
             }

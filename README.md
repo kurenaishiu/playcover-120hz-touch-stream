@@ -71,9 +71,9 @@ cd playcover-120hz-touch-stream
 1. **螢幕高刷新率回報**：Swizzle `UIScreen` 與 `NSScreen` 的 `maximumFramesPerSecond` 回傳 `120`，使遊戲內解鎖 120 FPS 設定選項。
 2. **真實 `CADisplayLink` + `CFRunLoopTimer` 相位鎖定補幀**：
    - 建立時直接回傳**原生 `CADisplayLink` 實例**（以輕量 trampoline + `objc_setAssociatedObject` 掛載狀態，並 swizzle `CADisplayLink` 的設定與 `timestamp`／`duration`／`targetTimestamp` 屬性），不再使用自建假 Proxy 物件。
-   - **僅於目標幀率 `> 60 Hz`（或未設定 `preferredFramesPerSecond` / `preferredFrameRateRange`）且該 `CADisplayLink` 目前在 ~60Hz 螢幕（週期 `14–20 ms`）實際執行時**，維持原生 60Hz VSync 觸發 **Tick A**，並在當下執行緒的 `CFRunLoop` 與現行 mode 排入一個容忍度為 `0`（`CFRunLoopTimerSetTolerance(timer, 0)`）的單發 **`CFRunLoopTimer`**，於 **`link.timestamp + realDur / 2`**（即硬體 VSync 後 `+8.33 ms`）觸發 **Tick B**（附 `0.85 × realDur` 超時防重疊保護與 `inFlight` 互斥保護）。
-   - 當遊戲**明確將幀率設為 `<= 60 Hz`**，或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
-   - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，避免誤攔 `WebKit`、`UIKit` 等系統內部 `CADisplayLink`。
+   - **僅於目標幀率 `> 60 Hz`（或未設定 `preferredFramesPerSecond` / `preferredFrameRateRange`）且該 `CADisplayLink` 目前在 ~60Hz 螢幕（週期 `14–20 ms`）實際執行時**，維持原生 60Hz VSync 觸發 **Tick A**，動態量測 macOS `CADisplayLink.timestamp` 至主執行緒喚醒的基底延遲偏移（`baseOffset`），並在當下執行緒的 `CFRunLoop`（`kCFRunLoopCommonModes`）排入容忍度為 `0`（`CFRunLoopTimerSetTolerance(timer, 0)`）的單發 **`CFRunLoopTimer`**，於 **`link.timestamp + baseOffset + realDur / 2`** 觸發 **Tick B**（附 `0.85 × realDur` 超時防重疊保護與 `inFlight` 互斥保護）。
+   - 當遊戲**明確將幀率設為 `<= 60 Hz`**（包含以舊版 `frameInterval` 指定 30 FPS 的大廳場景，自動換算回 `preferredFramesPerSecond` 並將底層 `frameInterval` 維持 `1`，避免在 60Hz 顯示器上被誤除以倍數掉成 15 FPS），或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
+   - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，並排除背景監控型 SDK（如 `*FrameMonitor*`），避免誤攔 `WebKit`、`UIKit` 或遙測監控 `CADisplayLink` 幹擾主迴圈；同時針對多 link 同週期觸發做 VSync 時槽去重，確保 `gVSyncEpoch` 每個 60Hz 週期只推進一格。
 3. **主 `CAMetalLayer` 狀態切換與 VSync Epoch 2:1 抽幀**：
    - 於主執行緒檢查圖層所屬 `UIView` / `UIWindow` 可見性與螢幕原生刷新率，僅針對目前可見的主遊戲 `CAMetalLayer`（尺寸 `>= 600 × 400`，避免被同尺寸隱藏疊層搶佔）進行處理。
    - **狀態切換式 `displaySyncEnabled` 控制**：僅在進入與離開 120Hz 模式時切換一次 `displaySyncEnabled`（進入時記錄遊戲原本設定再設為 `NO`，離開時還原遊戲原本設定），不在每幀 `nextDrawable` 強制覆寫。
