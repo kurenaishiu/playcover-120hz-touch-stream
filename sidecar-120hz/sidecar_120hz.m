@@ -18,12 +18,12 @@ static NSLock *gStatsLock = nil;
 static NSMutableArray<NSNumber *> *gDisplayLinkTs = nil;
 static NSMutableArray<NSNumber *> *gMetalTs = nil;
 static atomic_uint_fast64_t gInFlightDrops = 0;
-static atomic_uint_fast64_t gPresentCounter = 0;
 static atomic_uint_fast64_t gPresentedCount = 0;
 static atomic_uint_fast64_t gSkippedPresentCount = 0;
 
 static atomic_int gActive120LinkCount = 0;
-static atomic_bool gNativeHighRefresh = false;
+static atomic_uint_fast64_t gVSyncEpoch = 0;
+static atomic_uint_fast64_t gLast120TickBits = 0;
 
 static os_unfair_lock gLayerLock = OS_UNFAIR_LOCK_INIT;
 __weak static CAMetalLayer *gGameMetalLayer = nil;
@@ -41,11 +41,35 @@ static int gLastDisplaySync = -1;
 static double gLastEffectiveHz = 0.0;
 static NSMutableSet<NSString *> *gActiveTargets = nil;
 
+static const void * const kDLStateKey = &kDLStateKey;
+static const void * const kMetalLayerStateKey = &kMetalLayerStateKey;
+static const void * const kDrawableDecisionKey = &kDrawableDecisionKey;
+
+static NSNumber *gTagSkip = nil;
+static NSNumber *gTagPresent = nil;
+static NSNumber *gTagPresented = nil;
+static NSNumber *gTagSkipped = nil;
+
 static IMP replaceInstanceMethod(Class cls, SEL sel, IMP newImp);
 static IMP replaceClassMethod(Class cls, SEL sel, IMP newImp);
 
-static inline BOOL isSidecar120Active(void) {
-    return (atomic_load(&gActive120LinkCount) > 0) && !atomic_load(&gNativeHighRefresh);
+static inline uint64_t doubleToBits(double v) {
+    uint64_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static inline double bitsToDouble(uint64_t b) {
+    double v = 0.0;
+    memcpy(&v, &b, sizeof(v));
+    return v;
+}
+
+static inline BOOL isAny120LinkActivelyTicking(void) {
+    if (atomic_load(&gActive120LinkCount) <= 0) return NO;
+    double lastTick = bitsToDouble(atomic_load(&gLast120TickBits));
+    if (lastTick <= 0.0) return NO;
+    return (CACurrentMediaTime() - lastTick) < 0.25;
 }
 
 static void writeLog(NSString *line) {
@@ -70,6 +94,9 @@ static NSString *computeWindowStats(NSString *tag, NSArray<NSNumber *> *samples)
         return [NSString stringWithFormat:@"%@ events=%lu", tag, (unsigned long)n];
     }
     double *dts = (double *)malloc(sizeof(double) * (n - 1));
+    if (!dts) {
+        return [NSString stringWithFormat:@"%@ events=%lu (oom)", tag, (unsigned long)n];
+    }
     NSUInteger valid = 0;
     for (NSUInteger i = 1; i < n; i++) {
         double dtMs = ([samples[i] doubleValue] - [samples[i - 1] doubleValue]) * 1000.0;
@@ -111,23 +138,157 @@ static NSInteger swizzled_NSScreen_maxFPS(id self, SEL _cmd) {
     return 120;
 }
 
-// MARK: - Targeted Primary CAMetalLayer & 2:1 Presentation Decimation
+// MARK: - Per-Layer Metal State & VSync-Epoch Drawable Tagging
 
-static void updatePrimaryMetalLayer(CAMetalLayer *layer) {
-    if (!layer) return;
+@interface SidecarMetalLayerState : NSObject {
+@public
+    os_unfair_lock _lock;
+    BOOL _hasRecordedDesiredSync;
+    BOOL _gameDesiredDisplaySync;
+    BOOL _displaySyncForcedOff;
+    BOOL _is60HzScreen;
+    BOOL _isVisibleWindowLayer;
+    BOOL _hasCheckedWindow;
+    double _lastScreenCheckTime;
+    double _drawableArea;
+    uint64_t _lastPresentedEpoch;
+    double _lastPresentedTime;
+}
+@end
+
+@implementation SidecarMetalLayerState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _hasRecordedDesiredSync = NO;
+        _gameDesiredDisplaySync = YES;
+        _displaySyncForcedOff = NO;
+        _is60HzScreen = YES;
+        _isVisibleWindowLayer = NO;
+        _hasCheckedWindow = NO;
+        _lastScreenCheckTime = 0.0;
+        _drawableArea = 0.0;
+        _lastPresentedEpoch = 0;
+        _lastPresentedTime = 0.0;
+    }
+    return self;
+}
+@end
+
+static SidecarMetalLayerState *getOrCreateMetalLayerState(id layer) {
+    if (!layer) return nil;
+    SidecarMetalLayerState *st = objc_getAssociatedObject(layer, kMetalLayerStateKey);
+    if (st) return st;
+    SidecarMetalLayerState *created = [[SidecarMetalLayerState alloc] init];
+    os_unfair_lock_lock(&gLayerLock);
+    st = objc_getAssociatedObject(layer, kMetalLayerStateKey);
+    if (!st) {
+        objc_setAssociatedObject(layer, kMetalLayerStateKey, created, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        st = created;
+    }
+    os_unfair_lock_unlock(&gLayerLock);
+    return st;
+}
+
+static void scheduleMainThreadLayerCheck(CAMetalLayer *layer, SidecarMetalLayerState *st) {
+    if (!layer || !st) return;
+    double now = CACurrentMediaTime();
+    os_unfair_lock_lock(&st->_lock);
+    BOOL shouldSchedule = ((now - st->_lastScreenCheckTime) >= 0.5);
+    if (shouldSchedule) {
+        st->_lastScreenCheckTime = now;
+    }
+    os_unfair_lock_unlock(&st->_lock);
+    if (!shouldSchedule) return;
+
+    __weak CAMetalLayer *weakLayer = layer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CAMetalLayer *strongLayer = weakLayer;
+        if (!strongLayer) return;
+
+        CALayer *p = strongLayer;
+        UIView *foundView = nil;
+        for (int depth = 0; p && depth < 16; depth++) {
+            id del = p.delegate;
+            if (del && [del isKindOfClass:[UIView class]]) {
+                foundView = (UIView *)del;
+                break;
+            }
+            p = p.superlayer;
+        }
+
+        UIWindow *win = foundView ? foundView.window : nil;
+        BOOL visible = (foundView != nil && win != nil && !foundView.hidden && !strongLayer.hidden && foundView.alpha > 0.01);
+        BOOL is60 = YES;
+        if (win && win.screen && gOrigUIScreenMaxFPS) {
+            NSInteger hwFps = ((NSInteger (*)(id, SEL))gOrigUIScreenMaxFPS)(win.screen, @selector(maximumFramesPerSecond));
+            is60 = (hwFps <= 0) ? YES : (hwFps >= 50 && hwFps <= 71);
+        }
+
+        SidecarMetalLayerState *layerState = objc_getAssociatedObject(strongLayer, kMetalLayerStateKey);
+        if (!layerState) return;
+        os_unfair_lock_lock(&layerState->_lock);
+        layerState->_isVisibleWindowLayer = visible;
+        layerState->_is60HzScreen = is60;
+        layerState->_hasCheckedWindow = YES;
+        os_unfair_lock_unlock(&layerState->_lock);
+
+        if (!visible) {
+            os_unfair_lock_lock(&gLayerLock);
+            if (gGameMetalLayer == strongLayer) {
+                gGameMetalLayer = nil;
+                gGameMetalLayerArea = 0.0;
+            }
+            os_unfair_lock_unlock(&gLayerLock);
+        }
+    });
+}
+
+static void updatePrimaryMetalLayer(CAMetalLayer *layer, SidecarMetalLayerState *st) {
+    if (!layer || !st) return;
     CGSize sz = layer.drawableSize;
     double area = (double)sz.width * (double)sz.height;
 
+    os_unfair_lock_lock(&st->_lock);
+    st->_drawableArea = area;
+    BOOL checked = st->_hasCheckedWindow;
+    BOOL visible = st->_isVisibleWindowLayer;
+    os_unfair_lock_unlock(&st->_lock);
+
     os_unfair_lock_lock(&gLayerLock);
     CAMetalLayer *cur = gGameMetalLayer;
-    if (!cur) {
-        if (sz.width >= 600.0 && sz.height >= 400.0) {
-            gGameMetalLayer = layer;
-            gGameMetalLayerArea = area;
+    if (checked && !visible) {
+        if (cur == layer) {
+            gGameMetalLayer = nil;
+            gGameMetalLayerArea = 0.0;
         }
-    } else if (cur == layer) {
+        os_unfair_lock_unlock(&gLayerLock);
+        return;
+    }
+
+    if (cur == layer) {
         gGameMetalLayerArea = area;
-    } else if (sz.width >= 600.0 && sz.height >= 400.0 && area >= gGameMetalLayerArea) {
+        os_unfair_lock_unlock(&gLayerLock);
+        return;
+    }
+
+    if (sz.width < 600.0 || sz.height < 400.0) {
+        os_unfair_lock_unlock(&gLayerLock);
+        return;
+    }
+
+    BOOL curHidden = NO;
+    if (cur) {
+        SidecarMetalLayerState *curSt = objc_getAssociatedObject(cur, kMetalLayerStateKey);
+        if (curSt) {
+            os_unfair_lock_lock(&curSt->_lock);
+            curHidden = (curSt->_hasCheckedWindow && !curSt->_isVisibleWindowLayer);
+            os_unfair_lock_unlock(&curSt->_lock);
+        }
+    }
+
+    if (!cur || curHidden || area > (gGameMetalLayerArea * 1.05)) {
         gGameMetalLayer = layer;
         gGameMetalLayerArea = area;
     }
@@ -150,110 +311,227 @@ static BOOL isGameDrawable(id drawable) {
 
 static IMP gOrigMetalSetDisplaySyncEnabled = NULL;
 static void swizzled_Metal_setDisplaySyncEnabled(id self, SEL _cmd, BOOL enabled) {
+    SidecarMetalLayerState *st = getOrCreateMetalLayerState(self);
     BOOL targetEnabled = enabled;
-    BOOL primary = isPrimaryMetalLayer(self);
-    if (primary && isSidecar120Active()) {
+    os_unfair_lock_lock(&st->_lock);
+    st->_gameDesiredDisplaySync = enabled;
+    st->_hasRecordedDesiredSync = YES;
+    if (st->_displaySyncForcedOff) {
         targetEnabled = NO;
     }
+    os_unfair_lock_unlock(&st->_lock);
+
     if (gOrigMetalSetDisplaySyncEnabled) {
         ((void (*)(id, SEL, BOOL))gOrigMetalSetDisplaySyncEnabled)(self, _cmd, targetEnabled);
     }
-    if (gLoggingEnabled && primary) {
+    if (gLoggingEnabled && isPrimaryMetalLayer(self)) {
         [gStatsLock lock];
         gLastDisplaySync = targetEnabled ? 1 : 0;
         [gStatsLock unlock];
     }
 }
 
-static IMP gOrigCB_presentDrawable = NULL;
-static IMP gOrigCB_presentAfterMin = NULL;
-static IMP gOrigCB_presentAtTime = NULL;
+static void syncDisplaySyncForLayer(CAMetalLayer *layer, SidecarMetalLayerState *st, BOOL wantBypass) {
+    SEL setSyncSel = NSSelectorFromString(@"setDisplaySyncEnabled:");
+    SEL getSyncSel = NSSelectorFromString(@"displaySyncEnabled");
+    if (![layer respondsToSelector:setSyncSel]) return;
 
-static BOOL shouldPresent120Decimated(id drawable) {
-    if (!isGameDrawable(drawable) || !isSidecar120Active()) {
-        if (gLoggingEnabled) atomic_fetch_add(&gPresentedCount, 1);
+    os_unfair_lock_lock(&st->_lock);
+    BOOL alreadyForced = st->_displaySyncForcedOff;
+    BOOL needInitialRead = (wantBypass && !alreadyForced && !st->_hasRecordedDesiredSync);
+    BOOL desired = st->_gameDesiredDisplaySync;
+    os_unfair_lock_unlock(&st->_lock);
+
+    if (wantBypass == alreadyForced) return;
+
+    if (needInitialRead && [layer respondsToSelector:getSyncSel]) {
+        BOOL currentSync = ((BOOL (*)(id, SEL))objc_msgSend)(layer, getSyncSel);
+        os_unfair_lock_lock(&st->_lock);
+        if (!st->_hasRecordedDesiredSync) {
+            st->_gameDesiredDisplaySync = currentSync;
+            st->_hasRecordedDesiredSync = YES;
+        }
+        os_unfair_lock_unlock(&st->_lock);
+    }
+
+    BOOL applySync = YES;
+    os_unfair_lock_lock(&st->_lock);
+    if (wantBypass) {
+        st->_displaySyncForcedOff = YES;
+        applySync = NO;
+    } else {
+        st->_displaySyncForcedOff = NO;
+        applySync = st->_hasRecordedDesiredSync ? st->_gameDesiredDisplaySync : desired;
+    }
+    os_unfair_lock_unlock(&st->_lock);
+
+    if (gOrigMetalSetDisplaySyncEnabled) {
+        ((void (*)(id, SEL, BOOL))gOrigMetalSetDisplaySyncEnabled)(layer, setSyncSel, applySync);
+    } else {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, setSyncSel, applySync);
+    }
+
+    if (gLoggingEnabled && isPrimaryMetalLayer(layer)) {
+        [gStatsLock lock];
+        gLastDisplaySync = applySync ? 1 : 0;
+        [gStatsLock unlock];
+    }
+}
+
+// MARK: - MTLCommandBuffer Hook via Runtime Class Discovery
+
+static _Thread_local int tCBHookDepth = 0;
+
+static CFMutableSetRef getHookedMethodSet(void) {
+    static CFMutableSetRef set = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+    });
+    return set;
+}
+
+static BOOL consumeDrawablePresentDecision(id<MTLDrawable> drawable) {
+    NSNumber *tag = drawable ? objc_getAssociatedObject(drawable, kDrawableDecisionKey) : nil;
+    if (!tag) {
+        if (gLoggingEnabled && tCBHookDepth == 0 && isGameDrawable(drawable)) {
+            atomic_fetch_add(&gPresentedCount, 1);
+        }
         return YES;
     }
-    uint64_t cnt = atomic_fetch_add(&gPresentCounter, 1) + 1;
-    BOOL doPresent = ((cnt & 1ULL) == 1ULL);
-    if (gLoggingEnabled) {
-        if (doPresent) {
-            atomic_fetch_add(&gPresentedCount, 1);
-        } else {
-            atomic_fetch_add(&gSkippedPresentCount, 1);
+    NSInteger v = [tag integerValue];
+    if (v == 0 || v == -1) {
+        if (v == 0) {
+            objc_setAssociatedObject(drawable, kDrawableDecisionKey, gTagSkipped, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (gLoggingEnabled && tCBHookDepth == 0) atomic_fetch_add(&gSkippedPresentCount, 1);
         }
+        return NO;
     }
-    return doPresent;
+    if (v == 1) {
+        objc_setAssociatedObject(drawable, kDrawableDecisionKey, gTagPresented, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (gLoggingEnabled && tCBHookDepth == 0) atomic_fetch_add(&gPresentedCount, 1);
+    }
+    return YES;
 }
 
-static void swizzled_CB_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
-    if (!shouldPresent120Decimated(drawable)) return;
-    if (gOrigCB_presentDrawable) {
-        ((void (*)(id, SEL, id))gOrigCB_presentDrawable)(self, _cmd, drawable);
+static NSUInteger hookCommandBufferClassHierarchy(Class cls, CFMutableSetRef hookedMethods) {
+    NSUInteger hooked = 0;
+    SEL sPresent = @selector(presentDrawable:);
+    SEL sAfterMin = @selector(presentDrawable:afterMinimumDuration:);
+    SEL sAtTime = @selector(presentDrawable:atTime:);
+
+    for (Class c = cls; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+        unsigned int mc = 0;
+        Method *methods = class_copyMethodList(c, &mc);
+        if (!methods) continue;
+
+        for (unsigned int i = 0; i < mc; i++) {
+            Method m = methods[i];
+            SEL name = method_getName(m);
+            if (name != sPresent && name != sAfterMin && name != sAtTime) continue;
+            if (CFSetContainsValue(hookedMethods, m)) continue;
+
+            IMP origIMP = method_getImplementation(m);
+            if (!origIMP) continue;
+
+            IMP newIMP = NULL;
+            if (name == sPresent) {
+                newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable) {
+                    if (!consumeDrawablePresentDecision(drawable)) return;
+                    tCBHookDepth++;
+                    ((void (*)(id, SEL, id))origIMP)(selfObj, sPresent, drawable);
+                    tCBHookDepth--;
+                });
+            } else if (name == sAfterMin) {
+                newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable, CFTimeInterval duration) {
+                    BOOL tagged = (drawable && objc_getAssociatedObject(drawable, kDrawableDecisionKey) != nil);
+                    if (!consumeDrawablePresentDecision(drawable)) return;
+                    tCBHookDepth++;
+                    if (tagged) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(selfObj, sPresent, drawable);
+                    } else {
+                        ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(selfObj, sAfterMin, drawable, duration);
+                    }
+                    tCBHookDepth--;
+                });
+            } else if (name == sAtTime) {
+                newIMP = imp_implementationWithBlock(^void(id selfObj, id<MTLDrawable> drawable, CFTimeInterval presentationTime) {
+                    BOOL tagged = (drawable && objc_getAssociatedObject(drawable, kDrawableDecisionKey) != nil);
+                    if (!consumeDrawablePresentDecision(drawable)) return;
+                    tCBHookDepth++;
+                    if (tagged) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(selfObj, sPresent, drawable);
+                    } else {
+                        ((void (*)(id, SEL, id, CFTimeInterval))origIMP)(selfObj, sAtTime, drawable, presentationTime);
+                    }
+                    tCBHookDepth--;
+                });
+            }
+
+            if (newIMP) {
+                method_setImplementation(m, newIMP);
+                CFSetAddValue(hookedMethods, m);
+                hooked++;
+            }
+        }
+        free(methods);
     }
+    return hooked;
 }
 
-static void swizzled_CB_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
-    if (!isGameDrawable(drawable) || !isSidecar120Active()) {
-        if (gLoggingEnabled) atomic_fetch_add(&gPresentedCount, 1);
-        if (gOrigCB_presentAfterMin) {
-            ((void (*)(id, SEL, id, CFTimeInterval))gOrigCB_presentAfterMin)(self, _cmd, drawable, duration);
-        } else if (gOrigCB_presentDrawable) {
-            ((void (*)(id, SEL, id))gOrigCB_presentDrawable)(self, @selector(presentDrawable:), drawable);
-        }
-        return;
-    }
-    if (!shouldPresent120Decimated(drawable)) return;
-    if (gOrigCB_presentDrawable) {
-        ((void (*)(id, SEL, id))gOrigCB_presentDrawable)(self, @selector(presentDrawable:), drawable);
-    } else if (gOrigCB_presentAfterMin) {
-        ((void (*)(id, SEL, id, CFTimeInterval))gOrigCB_presentAfterMin)(self, _cmd, drawable, duration);
-    }
-}
+static void installCommandBufferHooksOnce(CAMetalLayer *layerHint) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFMutableSetRef hookedMethods = getHookedMethodSet();
+        Protocol *cbProto = @protocol(MTLCommandBuffer);
+        unsigned int numClasses = 0;
+        Class *classes = objc_copyClassList(&numClasses);
+        NSUInteger totalHooked = 0;
+        NSUInteger matchedClasses = 0;
 
-static void swizzled_CB_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval presentationTime) {
-    if (!isGameDrawable(drawable) || !isSidecar120Active()) {
-        if (gLoggingEnabled) atomic_fetch_add(&gPresentedCount, 1);
-        if (gOrigCB_presentAtTime) {
-            ((void (*)(id, SEL, id, CFTimeInterval))gOrigCB_presentAtTime)(self, _cmd, drawable, presentationTime);
-        } else if (gOrigCB_presentDrawable) {
-            ((void (*)(id, SEL, id))gOrigCB_presentDrawable)(self, @selector(presentDrawable:), drawable);
+        if (classes) {
+            for (unsigned int i = 0; i < numClasses; i++) {
+                Class cls = classes[i];
+                if (class_conformsToProtocol(cls, cbProto)) {
+                    matchedClasses++;
+                    totalHooked += hookCommandBufferClassHierarchy(cls, hookedMethods);
+                }
+            }
+            free(classes);
         }
-        return;
-    }
-    if (!shouldPresent120Decimated(drawable)) return;
-    if (gOrigCB_presentDrawable) {
-        ((void (*)(id, SEL, id))gOrigCB_presentDrawable)(self, @selector(presentDrawable:), drawable);
-    } else if (gOrigCB_presentAtTime) {
-        ((void (*)(id, SEL, id, CFTimeInterval))gOrigCB_presentAtTime)(self, _cmd, drawable, presentationTime);
-    }
+
+        if (totalHooked == 0) {
+            id<MTLDevice> dev = (layerHint && layerHint.device) ? layerHint.device : MTLCreateSystemDefaultDevice();
+            id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+            id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
+            if (cb) {
+                totalHooked += hookCommandBufferClassHierarchy([cb class], hookedMethods);
+            }
+        }
+
+        if (gLoggingEnabled) {
+            writeLog([NSString stringWithFormat:@"Hooked MTLCommandBuffer classes=%lu methods=%lu",
+                      (unsigned long)matchedClasses, (unsigned long)totalHooked]);
+        }
+    });
 }
 
 static IMP gOrigMetalNextDrawable = NULL;
 static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     CAMetalLayer *layerSelf = (CAMetalLayer *)self;
-    updatePrimaryMetalLayer(layerSelf);
+    SidecarMetalLayerState *st = getOrCreateMetalLayerState(layerSelf);
+
+    scheduleMainThreadLayerCheck(layerSelf, st);
+    updatePrimaryMetalLayer(layerSelf, st);
 
     BOOL primary = isPrimaryMetalLayer(layerSelf);
+    os_unfair_lock_lock(&st->_lock);
+    BOOL is60HzScreen = st->_is60HzScreen;
+    os_unfair_lock_unlock(&st->_lock);
+
+    BOOL wantBypass = (primary && is60HzScreen && isAny120LinkActivelyTicking());
     if (primary) {
-        SEL setSyncSel = NSSelectorFromString(@"setDisplaySyncEnabled:");
-        SEL getSyncSel = NSSelectorFromString(@"displaySyncEnabled");
-        if ([self respondsToSelector:getSyncSel] && [self respondsToSelector:setSyncSel]) {
-            BOOL wantSync = !isSidecar120Active();
-            BOOL cur = ((BOOL (*)(id, SEL))objc_msgSend)(self, getSyncSel);
-            if (cur != wantSync) {
-                if (gOrigMetalSetDisplaySyncEnabled) {
-                    ((void (*)(id, SEL, BOOL))gOrigMetalSetDisplaySyncEnabled)(self, setSyncSel, wantSync);
-                } else {
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(self, setSyncSel, wantSync);
-                }
-            }
-            if (gLoggingEnabled) {
-                [gStatsLock lock];
-                gLastDisplaySync = ((BOOL (*)(id, SEL))objc_msgSend)(self, getSyncSel) ? 1 : 0;
-                [gStatsLock unlock];
-            }
-        }
+        syncDisplaySyncForLayer(layerSelf, st, wantBypass);
     }
 
     double t0 = gLoggingEnabled ? CACurrentMediaTime() : 0.0;
@@ -261,26 +539,31 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     double now = gLoggingEnabled ? CACurrentMediaTime() : 0.0;
 
     if (drawable) {
-        static dispatch_once_t drawHookOnce;
-        dispatch_once(&drawHookOnce, ^{
-            id<MTLDevice> dev = layerSelf.device ?: MTLCreateSystemDefaultDevice();
-            id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
-            id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
-            Class cbCls = cb ? [cb class] : Nil;
-            if (cbCls) {
-                gOrigCB_presentDrawable = replaceInstanceMethod(cbCls, @selector(presentDrawable:), (IMP)swizzled_CB_presentDrawable);
-                gOrigCB_presentAfterMin = replaceInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:), (IMP)swizzled_CB_presentDrawableAfterMin);
-                gOrigCB_presentAtTime = replaceInstanceMethod(cbCls, @selector(presentDrawable:atTime:), (IMP)swizzled_CB_presentDrawableAtTime);
+        installCommandBufferHooksOnce(layerSelf);
+
+        if (wantBypass) {
+            uint64_t epoch = atomic_load(&gVSyncEpoch);
+            BOOL doPresent = NO;
+            os_unfair_lock_lock(&st->_lock);
+            double dt = now - st->_lastPresentedTime;
+            if (st->_lastPresentedTime == 0.0 ||
+                (epoch != st->_lastPresentedEpoch && dt >= 0.0105) ||
+                dt >= 0.022) {
+                doPresent = YES;
+                st->_lastPresentedEpoch = epoch;
+                st->_lastPresentedTime = now;
             }
-            writeLog([NSString stringWithFormat:@"Lazy hooked MTLCommandBuffer(%@) present=%s afterMin=%s atTime=%s",
-                      cbCls ? NSStringFromClass(cbCls) : @"<nil>",
-                      gOrigCB_presentDrawable ? "OK" : "NO",
-                      gOrigCB_presentAfterMin ? "OK" : "NO",
-                      gOrigCB_presentAtTime ? "OK" : "NO"]);
-        });
+            os_unfair_lock_unlock(&st->_lock);
+
+            objc_setAssociatedObject(drawable, kDrawableDecisionKey,
+                                     doPresent ? gTagPresent : gTagSkip,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            objc_setAssociatedObject(drawable, kDrawableDecisionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
 
-    updatePrimaryMetalLayer(layerSelf);
+    updatePrimaryMetalLayer(layerSelf, st);
 
     if (gLoggingEnabled && isPrimaryMetalLayer(layerSelf)) {
         CGSize sz = layerSelf.drawableSize;
@@ -297,114 +580,171 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     return drawable;
 }
 
-// MARK: - VSync-Phase-Locked Hybrid CADisplayLink Proxy
+// MARK: - Real CADisplayLink + Associated SidecarDLState + CFRunLoopTimer Midpoint
 
-@class Sidecar120DisplayLink;
-
-@interface SidecarDLTrampoline : NSObject
-@property (nonatomic, weak) Sidecar120DisplayLink *owner;
-- (void)onRealDisplayLink:(CADisplayLink *)link;
-@end
-
-@interface Sidecar120DisplayLink : NSObject
-@property (nonatomic, strong) id target;
-@property (nonatomic, assign) SEL selector;
-@property (nonatomic, assign) CFTimeInterval timestamp;
-@property (nonatomic, assign) CFTimeInterval targetTimestamp;
-@property (nonatomic, assign) CFTimeInterval duration;
-@property (nonatomic, assign, getter=isPaused) BOOL paused;
-@property (nonatomic, assign) NSInteger preferredFramesPerSecond;
-@property (nonatomic, assign) CAFrameRateRange preferredFrameRateRange;
-@property (nonatomic, assign) NSInteger frameInterval;
-- (instancetype)initWithTarget:(id)target
-                      selector:(SEL)sel
-                 origCreateIMP:(IMP)origCreateIMP
-                     createObj:(id)createObj
-                     createSel:(SEL)createSel;
-- (void)handleNativeTick:(CADisplayLink *)link;
-@end
-
-@implementation SidecarDLTrampoline
-- (void)onRealDisplayLink:(CADisplayLink *)link {
-    [self.owner handleNativeTick:link];
-}
-@end
-
-@implementation Sidecar120DisplayLink {
-    NSLock *_lock;
-    NSMutableSet<NSString *> *_modes;
-    CFRunLoopRef _runLoop;
-    dispatch_queue_t _timerQueue;
-    dispatch_source_t _midpointTimer;
-    SidecarDLTrampoline *_trampoline;
-    CADisplayLink *_realLink;
+@interface SidecarDLState : NSObject {
+@public
+    os_unfair_lock _lock;
+    id _userTarget;
+    SEL _userSelector;
+    __weak CADisplayLink *_link;
+    NSInteger _preferredFPS;
+    CAFrameRateRange _preferredRange;
+    NSInteger _frameInterval;
+    BOOL _paused;
+    BOOL _active120;
+    BOOL _inSyntheticTick;
+    CFTimeInterval _syntheticTimestamp;
+    CFTimeInterval _syntheticDuration;
+    CFTimeInterval _syntheticTargetTimestamp;
+    CFRunLoopTimerRef _midpointTimer;
+    CFTimeInterval _pendingTickBTimestamp;
+    CFTimeInterval _pendingTickBHalfDur;
+    CFTimeInterval _pendingTickBDeadline;
     atomic_bool _inFlight;
     atomic_bool _invalidated;
-    BOOL _active120;
     double _currentHz;
 }
+- (instancetype)initWithTarget:(id)target selector:(SEL)sel;
+- (void)onRealDisplayLink:(CADisplayLink *)link;
+- (void)setActive120Locked:(BOOL)want120;
+- (void)cancelMidpointTimerLocked;
+- (double)computeEffectiveHzLocked;
+- (void)invokeUserTargetWithLink:(CADisplayLink *)link;
+@end
 
-- (instancetype)initWithTarget:(id)target
-                      selector:(SEL)sel
-                 origCreateIMP:(IMP)origCreateIMP
-                     createObj:(id)createObj
-                     createSel:(SEL)createSel {
-    self = [super init];
-    if (self) {
-        _target = target;
-        _selector = sel;
-        _lock = [[NSLock alloc] init];
-        _modes = [NSMutableSet set];
-        _frameInterval = 1;
-        _preferredFramesPerSecond = 0;
-        _preferredFrameRateRange = CAFrameRateRangeDefault;
-        _paused = NO;
-        _active120 = NO;
-        _currentHz = 120.0;
-        _timestamp = CACurrentMediaTime();
-        _duration = 1.0 / 120.0;
-        _targetTimestamp = _timestamp + _duration;
-        atomic_init(&_inFlight, false);
-        atomic_init(&_invalidated, false);
+static IMP gOrigDL_preferredFPS = NULL;
+static IMP gOrigDL_setPreferredFPS = NULL;
+static IMP gOrigDL_preferredRange = NULL;
+static IMP gOrigDL_setPreferredRange = NULL;
+static IMP gOrigDL_frameInterval = NULL;
+static IMP gOrigDL_setFrameInterval = NULL;
+static IMP gOrigDL_setPaused = NULL;
+static IMP gOrigDL_invalidate = NULL;
+static IMP gOrigDL_timestamp = NULL;
+static IMP gOrigDL_duration = NULL;
+static IMP gOrigDL_targetTimestamp = NULL;
 
-        _trampoline = [[SidecarDLTrampoline alloc] init];
-        _trampoline.owner = self;
-        if (origCreateIMP) {
-            _realLink = ((id (*)(id, SEL, id, SEL))origCreateIMP)(createObj, createSel, _trampoline, @selector(onRealDisplayLink:));
-            _realLink.paused = NO;
+static _Thread_local int tDLHookDepth = 0;
+
+static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
+    SidecarDLState *state = (__bridge SidecarDLState *)info;
+    if (!state) return;
+
+    os_unfair_lock_lock(&state->_lock);
+    if (state->_midpointTimer == timer) {
+        CFRunLoopTimerInvalidate(timer);
+        CFRelease(state->_midpointTimer);
+        state->_midpointTimer = NULL;
+    }
+    BOOL stillActive = (!atomic_load(&state->_invalidated) && !state->_paused && state->_active120);
+    CFTimeInterval tickBTs = state->_pendingTickBTimestamp;
+    CFTimeInterval tickBHalf = state->_pendingTickBHalfDur;
+    CFTimeInterval tickBDeadline = state->_pendingTickBDeadline;
+    os_unfair_lock_unlock(&state->_lock);
+
+    CADisplayLink *link = state->_link;
+    double now = CACurrentMediaTime();
+    if (!stillActive || !link || now >= tickBDeadline) {
+        return;
+    }
+
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&state->_inFlight, &expected, true)) {
+        if (gLoggingEnabled) atomic_fetch_add(&gInFlightDrops, 1);
+        return;
+    }
+
+    @autoreleasepool {
+        state->_syntheticTimestamp = tickBTs;
+        state->_syntheticDuration = tickBHalf;
+        state->_syntheticTargetTimestamp = tickBTs + tickBHalf;
+        state->_inSyntheticTick = YES;
+
+        if (gLoggingEnabled) {
+            [gStatsLock lock];
+            [gDisplayLinkTs addObject:@(now)];
+            [gStatsLock unlock];
         }
 
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-        _timerQueue = dispatch_queue_create("sidecar.120hz.midpoint", attr);
+        [state invokeUserTargetWithLink:link];
+
+        state->_inSyntheticTick = NO;
+        atomic_store(&state->_inFlight, false);
+    }
+}
+
+@implementation SidecarDLState
+
+- (instancetype)initWithTarget:(id)target selector:(SEL)sel {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _userTarget = target;
+        _userSelector = sel;
+        _preferredFPS = 0;
+        _preferredRange = CAFrameRateRangeDefault;
+        _frameInterval = 1;
+        _paused = NO;
+        _active120 = NO;
+        _inSyntheticTick = NO;
+        _syntheticTimestamp = CACurrentMediaTime();
+        _syntheticDuration = 1.0 / 120.0;
+        _syntheticTargetTimestamp = _syntheticTimestamp + _syntheticDuration;
+        _midpointTimer = NULL;
+        _pendingTickBTimestamp = 0.0;
+        _pendingTickBHalfDur = 1.0 / 120.0;
+        _pendingTickBDeadline = 0.0;
+        atomic_init(&_inFlight, false);
+        atomic_init(&_invalidated, false);
+        _currentHz = 120.0;
     }
     return self;
 }
 
 - (void)dealloc {
-    [self invalidate];
-    [_lock lock];
-    if (_runLoop) {
-        CFRelease(_runLoop);
-        _runLoop = NULL;
+    os_unfair_lock_lock(&_lock);
+    [self cancelMidpointTimerLocked];
+    if (_active120) {
+        _active120 = NO;
+        atomic_fetch_sub(&gActive120LinkCount, 1);
     }
-    [_lock unlock];
+    _userTarget = nil;
+    os_unfair_lock_unlock(&_lock);
 }
 
-- (BOOL)isKindOfClass:(Class)aClass {
-    if (aClass == [CADisplayLink class] || [super isKindOfClass:aClass]) {
-        return YES;
+- (void)setActive120Locked:(BOOL)want120 {
+    if (want120 == _active120) return;
+    _active120 = want120;
+    if (want120) {
+        atomic_fetch_add(&gActive120LinkCount, 1);
+    } else {
+        atomic_fetch_sub(&gActive120LinkCount, 1);
     }
-    return NO;
 }
 
-- (double)computeEffectiveHz {
+- (void)cancelMidpointTimerLocked {
+    if (_midpointTimer) {
+        CFRunLoopTimerInvalidate(_midpointTimer);
+        CFRelease(_midpointTimer);
+        _midpointTimer = NULL;
+    }
+}
+
+- (double)computeEffectiveHzLocked {
     double hz = 120.0;
-    if (_preferredFramesPerSecond > 0) {
-        hz = (double)_preferredFramesPerSecond;
-    } else if (_preferredFrameRateRange.preferred > 0.0f) {
-        hz = (double)_preferredFrameRateRange.preferred;
-    } else if (_preferredFrameRateRange.maximum > 0.0f) {
-        hz = (double)_preferredFrameRateRange.maximum;
+    if (_preferredFPS > 0) {
+        hz = (double)_preferredFPS;
+    } else if (_preferredRange.preferred > 0.0f) {
+        hz = (double)_preferredRange.preferred;
+    } else if (_preferredRange.minimum > 60.0f) {
+        hz = (double)(_preferredRange.maximum > 0.0f ? _preferredRange.maximum : _preferredRange.minimum);
+    } else if (_preferredRange.maximum > 0.0f) {
+        if (_preferredRange.minimum > 0.0f && _preferredRange.minimum <= 60.0f) {
+            hz = 60.0;
+        } else {
+            hz = (double)_preferredRange.maximum;
+        }
     } else if (_frameInterval > 1) {
         hz = 120.0 / (double)_frameInterval;
     }
@@ -413,30 +753,13 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     return hz;
 }
 
-- (void)setActive120Locked:(BOOL)want120 {
-    if (want120 == _active120) return;
-    _active120 = want120;
-    if (want120) {
-        int prev = atomic_fetch_add(&gActive120LinkCount, 1);
-        if (prev == 0) {
-            atomic_store(&gPresentCounter, 0);
-        }
-    } else {
-        atomic_fetch_sub(&gActive120LinkCount, 1);
-    }
-}
-
-- (void)cancelMidpointTimerLocked {
-    if (_midpointTimer) {
-        dispatch_source_cancel(_midpointTimer);
-        _midpointTimer = nil;
-    }
-}
-
-- (void)invokeTarget {
-    id tgt = _target;
-    SEL sel = _selector;
+- (void)invokeUserTargetWithLink:(CADisplayLink *)link {
+    os_unfair_lock_lock(&_lock);
+    id tgt = _userTarget;
+    SEL sel = _userSelector;
+    os_unfair_lock_unlock(&_lock);
     if (!tgt || !sel) return;
+
     NSMethodSignature *sig = [tgt methodSignatureForSelector:sel];
     IMP imp = [tgt methodForSelector:sel];
     if (!imp || !sig) return;
@@ -445,7 +768,7 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     if (sig.numberOfArguments <= 2) {
         ((void (*)(id, SEL))imp)(tgt, sel);
     } else {
-        ((void (*)(id, SEL, id))imp)(tgt, sel, self);
+        ((void (*)(id, SEL, id))imp)(tgt, sel, link);
     }
     if (gLoggingEnabled) {
         double repMs = (CACurrentMediaTime() - r0) * 1000.0;
@@ -457,254 +780,324 @@ static id swizzled_Metal_nextDrawable(id self, SEL _cmd) {
     }
 }
 
-- (void)handleNativeTick:(CADisplayLink *)link {
-    if (atomic_load(&_invalidated) || _paused) return;
+- (void)onRealDisplayLink:(CADisplayLink *)link {
+    if (atomic_load(&_invalidated)) return;
 
-    double nativeDur = link.duration;
-    if (nativeDur > 0.001 && nativeDur <= 0.0105) {
-        atomic_store(&gNativeHighRefresh, true);
-    } else if (nativeDur > 0.0105) {
-        atomic_store(&gNativeHighRefresh, false);
-    }
+    double realDur = gOrigDL_duration ? ((CFTimeInterval (*)(id, SEL))gOrigDL_duration)(link, @selector(duration)) : (1.0 / 60.0);
+    double realTs = gOrigDL_timestamp ? ((CFTimeInterval (*)(id, SEL))gOrigDL_timestamp)(link, @selector(timestamp)) : CACurrentMediaTime();
 
-    [_lock lock];
+    BOOL is60HzDisplay = (realDur <= 0.001) ? YES : (realDur >= 0.014 && realDur <= 0.020);
+    double effDur = (realDur >= 0.014 && realDur <= 0.020) ? realDur : (1.0 / 60.0);
+
+    os_unfair_lock_lock(&_lock);
     [self cancelMidpointTimerLocked];
-    double effHz = [self computeEffectiveHz];
-    BOOL want120 = (!atomic_load(&_invalidated) && !_paused && _modes.count > 0 && effHz > 60.0);
-    [self setActive120Locked:want120];
-    BOOL runPhaseLockedMidpoint = (want120 && !atomic_load(&gNativeHighRefresh));
-    CFRunLoopRef rl = _runLoop;
-    NSString *mode = nil;
-    if ([_modes containsObject:(NSString *)kCFRunLoopCommonModes]) {
-        mode = (NSString *)kCFRunLoopCommonModes;
-    } else {
-        mode = [_modes anyObject];
-    }
-    if (rl) CFRetain(rl);
-    [_lock unlock];
+    double effHz = [self computeEffectiveHzLocked];
+    BOOL paused = _paused;
+    BOOL run120 = (!atomic_load(&_invalidated) && !paused && effHz > 60.0 && is60HzDisplay);
+    [self setActive120Locked:run120];
+    os_unfair_lock_unlock(&_lock);
 
-    if (!runPhaseLockedMidpoint) {
-        if (rl) CFRelease(rl);
-        _timestamp = link.timestamp;
-        _targetTimestamp = link.targetTimestamp;
-        _duration = link.duration;
+    if (paused) return;
+
+    if (gLoggingEnabled) {
+        [gStatsLock lock];
+        gLastEffectiveHz = effHz;
+        [gStatsLock unlock];
+    }
+
+    if (!run120) {
         if (gLoggingEnabled) {
+            double logNow = CACurrentMediaTime();
             [gStatsLock lock];
-            [gDisplayLinkTs addObject:@(_timestamp)];
+            [gDisplayLinkTs addObject:@(logNow)];
             [gStatsLock unlock];
         }
-        [self invokeTarget];
+        [self invokeUserTargetWithLink:link];
         return;
     }
 
-    // Phase-locked 120Hz: Tick A on hardware 60Hz VSync, Tick B at +realDur * 0.5 midpoint
-    double tickStart = CACurrentMediaTime();
-    double realDur = (nativeDur > 0.004 && nativeDur < 0.05) ? nativeDur : (1.0 / 60.0);
-    double halfDur = realDur * 0.5;
+    // Phase-locked 120Hz on 60Hz display: Tick A at VSync, Tick B via CFRunLoopTimer at realTs + halfDur
+    atomic_fetch_add(&gVSyncEpoch, 1);
+    atomic_store(&gLast120TickBits, doubleToBits(CACurrentMediaTime()));
 
+    double halfDur = effDur * 0.5;
     bool expectedA = false;
     if (atomic_compare_exchange_strong(&_inFlight, &expectedA, true)) {
-        _timestamp = link.timestamp;
-        _duration = halfDur;
-        _targetTimestamp = _timestamp + halfDur;
+        _syntheticTimestamp = realTs;
+        _syntheticDuration = halfDur;
+        _syntheticTargetTimestamp = realTs + halfDur;
+        _inSyntheticTick = YES;
         if (gLoggingEnabled) {
+            double logNowA = CACurrentMediaTime();
             [gStatsLock lock];
-            [gDisplayLinkTs addObject:@(_timestamp)];
+            [gDisplayLinkTs addObject:@(logNowA)];
             [gStatsLock unlock];
         }
-        [self invokeTarget];
+        [self invokeUserTargetWithLink:link];
+        _inSyntheticTick = NO;
         atomic_store(&_inFlight, false);
     } else if (gLoggingEnabled) {
         atomic_fetch_add(&gInFlightDrops, 1);
     }
 
-    double elapsedA = CACurrentMediaTime() - tickStart;
-    double delaySec = halfDur - elapsedA;
-    if (!rl || !mode || delaySec <= 0.0005) {
-        if (rl) CFRelease(rl);
+    double nowAfterA = CACurrentMediaTime();
+    double targetMediaTime = realTs + halfDur;
+    double delaySec = targetMediaTime - nowAfterA;
+    double deadline = realTs + effDur * 0.85;
+    if (delaySec <= 0.0005 || nowAfterA >= deadline) {
         return;
     }
 
-    [_lock lock];
-    if (atomic_load(&_invalidated) || _paused || !_active120 || atomic_load(&gNativeHighRefresh)) {
-        [_lock unlock];
-        CFRelease(rl);
+    os_unfair_lock_lock(&_lock);
+    if (atomic_load(&_invalidated) || _paused || !_active120) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
 
-    uint64_t delayNs = (uint64_t)llround(delaySec * 1000000000.0);
-    dispatch_source_t midTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _timerQueue);
-    dispatch_source_set_timer(midTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), DISPATCH_TIME_FOREVER, 250000ULL);
+    _pendingTickBTimestamp = targetMediaTime;
+    _pendingTickBHalfDur = halfDur;
+    _pendingTickBDeadline = deadline;
 
-    __weak Sidecar120DisplayLink *weakSelf = self;
-    dispatch_source_set_event_handler(midTimer, ^{
-        Sidecar120DisplayLink *strongSelf = weakSelf;
-        if (!strongSelf) {
-            CFRelease(rl);
-            return;
-        }
-
-        [strongSelf->_lock lock];
-        if (strongSelf->_midpointTimer == midTimer) {
-            dispatch_source_cancel(midTimer);
-            strongSelf->_midpointTimer = nil;
-        }
-        BOOL stillActive = (!atomic_load(&strongSelf->_invalidated) &&
-                            !strongSelf.isPaused &&
-                            strongSelf->_active120 &&
-                            !atomic_load(&gNativeHighRefresh));
-        [strongSelf->_lock unlock];
-
-        if (!stillActive || (CACurrentMediaTime() - tickStart) >= (realDur * 0.85)) {
-            CFRelease(rl);
-            return;
-        }
-
-        bool expectedB = false;
-        if (!atomic_compare_exchange_strong(&strongSelf->_inFlight, &expectedB, true)) {
-            if (gLoggingEnabled) atomic_fetch_add(&gInFlightDrops, 1);
-            CFRelease(rl);
-            return;
-        }
-
-        CFRunLoopPerformBlock(rl, (__bridge CFStringRef)mode, ^{
-            @autoreleasepool {
-                if (!atomic_load(&strongSelf->_invalidated) &&
-                    !strongSelf.isPaused &&
-                    !atomic_load(&gNativeHighRefresh) &&
-                    (CACurrentMediaTime() - tickStart) < (realDur * 0.85)) {
-                    double now = CACurrentMediaTime();
-                    strongSelf.timestamp = now;
-                    strongSelf.duration = halfDur;
-                    strongSelf.targetTimestamp = now + halfDur;
-                    if (gLoggingEnabled) {
-                        [gStatsLock lock];
-                        [gDisplayLinkTs addObject:@(now)];
-                        [gStatsLock unlock];
-                    }
-                    [strongSelf invokeTarget];
-                }
-                atomic_store(&strongSelf->_inFlight, false);
-            }
-        });
-        CFRunLoopWakeUp(rl);
-        CFRelease(rl);
-    });
-
-    _midpointTimer = midTimer;
-    [_lock unlock];
-    dispatch_resume(midTimer);
-}
-
-- (void)applyModeLocked {
-    if (atomic_load(&_invalidated)) return;
-    double hz = [self computeEffectiveHz];
-    if (gLoggingEnabled && fabs(hz - _currentHz) > 0.1) {
-        writeLog([NSString stringWithFormat:@"DisplayLink target=%@ effectiveHz: %.1f -> %.1f (%s)",
-                  NSStringFromClass([_target class]), _currentHz, hz,
-                  hz > 60.0 ? "VSYNC-PHASE-LOCKED-120" : "NATIVE-VSYNC"]);
+    CFRunLoopTimerContext ctx = {0, (__bridge void *)self, CFRetain, CFRelease, NULL};
+    CFAbsoluteTime fireDate = CFAbsoluteTimeGetCurrent() + delaySec;
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, fireDate, 0.0, 0, 0, midpointTimerCallback, &ctx);
+    if (timer) {
+        CFRunLoopTimerSetTolerance(timer, 0.0);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRunLoopMode mode = CFRunLoopCopyCurrentMode(rl);
+        CFRunLoopAddTimer(rl, timer, mode ? mode : kCFRunLoopDefaultMode);
+        if (mode) CFRelease(mode);
+        _midpointTimer = timer;
     }
-    _currentHz = hz;
-    _duration = 1.0 / hz;
-
-    if (gLoggingEnabled) {
-        [gStatsLock lock];
-        gLastEffectiveHz = hz;
-        [gStatsLock unlock];
-    }
-
-    BOOL want120 = (!_paused && _modes.count > 0 && hz > 60.0);
-    [self setActive120Locked:want120];
-    if (!want120) {
-        [self cancelMidpointTimerLocked];
-    }
-
-    if (_realLink) {
-        if (hz <= 60.0) {
-            _realLink.preferredFramesPerSecond = _preferredFramesPerSecond;
-            _realLink.preferredFrameRateRange = _preferredFrameRateRange;
-        } else {
-            _realLink.preferredFramesPerSecond = 0;
-            _realLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
-        }
-        _realLink.paused = _paused;
-    }
-}
-
-- (void)setPaused:(BOOL)paused {
-    [_lock lock];
-    _paused = paused;
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)setPreferredFramesPerSecond:(NSInteger)preferredFramesPerSecond {
-    [_lock lock];
-    _preferredFramesPerSecond = preferredFramesPerSecond;
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)setPreferredFrameRateRange:(CAFrameRateRange)preferredFrameRateRange {
-    [_lock lock];
-    _preferredFrameRateRange = preferredFrameRateRange;
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)setFrameInterval:(NSInteger)frameInterval {
-    [_lock lock];
-    _frameInterval = frameInterval > 0 ? frameInterval : 1;
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
-    if (!runloop || !mode || atomic_load(&_invalidated)) return;
-    [_lock lock];
-    CFRunLoopRef cfRL = [runloop getCFRunLoop];
-    if (_runLoop != cfRL) {
-        if (_runLoop) CFRelease(_runLoop);
-        _runLoop = cfRL;
-        if (_runLoop) CFRetain(_runLoop);
-    }
-    [_modes addObject:mode];
-    if (_realLink) {
-        [_realLink addToRunLoop:runloop forMode:mode];
-    }
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)removeFromRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode {
-    if (!runloop || !mode) return;
-    [_lock lock];
-    [_modes removeObject:mode];
-    if (_realLink) {
-        [_realLink removeFromRunLoop:runloop forMode:mode];
-    }
-    [self applyModeLocked];
-    [_lock unlock];
-}
-
-- (void)invalidate {
-    bool already = atomic_exchange(&_invalidated, true);
-    if (already) return;
-    [_lock lock];
-    [self cancelMidpointTimerLocked];
-    [self setActive120Locked:NO];
-    if (_realLink) {
-        [_realLink invalidate];
-        _realLink = nil;
-    }
-    _trampoline.owner = nil;
-    _trampoline = nil;
-    [_modes removeAllObjects];
-    _target = nil;
-    [_lock unlock];
+    os_unfair_lock_unlock(&_lock);
 }
 
 @end
+
+static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *state, double effHz, NSInteger reqFPS, CAFrameRateRange reqRange) {
+    if (gLoggingEnabled) {
+        os_unfair_lock_lock(&state->_lock);
+        double prevHz = state->_currentHz;
+        state->_currentHz = effHz;
+        id tgt = state->_userTarget;
+        os_unfair_lock_unlock(&state->_lock);
+        if (fabs(effHz - prevHz) > 0.1) {
+            writeLog([NSString stringWithFormat:@"DisplayLink target=%@ effectiveHz: %.1f -> %.1f (%s)",
+                      tgt ? NSStringFromClass([tgt class]) : @"<nil>", prevHz, effHz,
+                      effHz > 60.0 ? "VSYNC-PHASE-LOCKED-120" : "NATIVE-VSYNC"]);
+        }
+        [gStatsLock lock];
+        gLastEffectiveHz = effHz;
+        [gStatsLock unlock];
+    }
+
+    tDLHookDepth++;
+    if (effHz <= 60.0) {
+        if (gOrigDL_setPreferredFPS) {
+            ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), reqFPS);
+        }
+        if (gOrigDL_setPreferredRange) {
+            ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), reqRange);
+        }
+    } else {
+        if (gOrigDL_setPreferredFPS) {
+            ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), 0);
+        }
+        if (gOrigDL_setPreferredRange) {
+            ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), CAFrameRateRangeMake(60.0f, 120.0f, 120.0f));
+        }
+    }
+    tDLHookDepth--;
+}
+
+// MARK: - Swizzled CADisplayLink Methods
+
+static NSInteger swizzled_DL_preferredFPS(id self, SEL _cmd) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (st) {
+        os_unfair_lock_lock(&st->_lock);
+        NSInteger fps = st->_preferredFPS;
+        os_unfair_lock_unlock(&st->_lock);
+        return fps;
+    }
+    return gOrigDL_preferredFPS ? ((NSInteger (*)(id, SEL))gOrigDL_preferredFPS)(self, _cmd) : 0;
+}
+
+static void swizzled_DL_setPreferredFPS(id self, SEL _cmd, NSInteger fps) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (!st) {
+        if (gOrigDL_setPreferredFPS) ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(self, _cmd, fps);
+        return;
+    }
+    os_unfair_lock_lock(&st->_lock);
+    st->_preferredFPS = fps;
+    double effHz = [st computeEffectiveHzLocked];
+    CAFrameRateRange reqRange = st->_preferredRange;
+    if (effHz <= 60.0) {
+        [st setActive120Locked:NO];
+        [st cancelMidpointTimerLocked];
+    }
+    os_unfair_lock_unlock(&st->_lock);
+
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, fps, reqRange);
+}
+
+static CAFrameRateRange swizzled_DL_preferredRange(id self, SEL _cmd) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (st) {
+        os_unfair_lock_lock(&st->_lock);
+        CAFrameRateRange r = st->_preferredRange;
+        os_unfair_lock_unlock(&st->_lock);
+        return r;
+    }
+    return gOrigDL_preferredRange ? ((CAFrameRateRange (*)(id, SEL))gOrigDL_preferredRange)(self, _cmd) : CAFrameRateRangeDefault;
+}
+
+static void swizzled_DL_setPreferredRange(id self, SEL _cmd, CAFrameRateRange range) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (!st) {
+        if (gOrigDL_setPreferredRange) ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(self, _cmd, range);
+        return;
+    }
+    os_unfair_lock_lock(&st->_lock);
+    st->_preferredRange = range;
+    double effHz = [st computeEffectiveHzLocked];
+    NSInteger reqFPS = st->_preferredFPS;
+    if (effHz <= 60.0) {
+        [st setActive120Locked:NO];
+        [st cancelMidpointTimerLocked];
+    }
+    os_unfair_lock_unlock(&st->_lock);
+
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, range);
+}
+
+static NSInteger swizzled_DL_frameInterval(id self, SEL _cmd) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (st) {
+        os_unfair_lock_lock(&st->_lock);
+        NSInteger fi = st->_frameInterval;
+        os_unfair_lock_unlock(&st->_lock);
+        return fi;
+    }
+    return gOrigDL_frameInterval ? ((NSInteger (*)(id, SEL))gOrigDL_frameInterval)(self, _cmd) : 1;
+}
+
+static void swizzled_DL_setFrameInterval(id self, SEL _cmd, NSInteger frameInterval) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (!st) {
+        if (gOrigDL_setFrameInterval) ((void (*)(id, SEL, NSInteger))gOrigDL_setFrameInterval)(self, _cmd, frameInterval);
+        return;
+    }
+    NSInteger clamped = frameInterval > 0 ? frameInterval : 1;
+    os_unfair_lock_lock(&st->_lock);
+    st->_frameInterval = clamped;
+    double effHz = [st computeEffectiveHzLocked];
+    NSInteger reqFPS = st->_preferredFPS;
+    CAFrameRateRange reqRange = st->_preferredRange;
+    if (effHz <= 60.0) {
+        [st setActive120Locked:NO];
+        [st cancelMidpointTimerLocked];
+    }
+    os_unfair_lock_unlock(&st->_lock);
+
+    if (gOrigDL_setFrameInterval) {
+        tDLHookDepth++;
+        ((void (*)(id, SEL, NSInteger))gOrigDL_setFrameInterval)(self, _cmd, effHz > 60.0 ? 1 : clamped);
+        tDLHookDepth--;
+    }
+    configureRealDisplayLinkHz((CADisplayLink *)self, st, effHz, reqFPS, reqRange);
+}
+
+static void swizzled_DL_setPaused(id self, SEL _cmd, BOOL paused) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (st) {
+        os_unfair_lock_lock(&st->_lock);
+        st->_paused = paused;
+        if (paused) {
+            [st setActive120Locked:NO];
+            [st cancelMidpointTimerLocked];
+        }
+        os_unfair_lock_unlock(&st->_lock);
+    }
+    if (gOrigDL_setPaused) {
+        tDLHookDepth++;
+        ((void (*)(id, SEL, BOOL))gOrigDL_setPaused)(self, _cmd, paused);
+        tDLHookDepth--;
+    }
+}
+
+static void swizzled_DL_invalidate(id self, SEL _cmd) {
+    SidecarDLState *st = (tDLHookDepth == 0) ? objc_getAssociatedObject(self, kDLStateKey) : nil;
+    if (st) {
+        bool already = atomic_exchange(&st->_invalidated, true);
+        if (!already) {
+            os_unfair_lock_lock(&st->_lock);
+            [st cancelMidpointTimerLocked];
+            [st setActive120Locked:NO];
+            st->_userTarget = nil;
+            os_unfair_lock_unlock(&st->_lock);
+        }
+    }
+    if (gOrigDL_invalidate) {
+        tDLHookDepth++;
+        ((void (*)(id, SEL))gOrigDL_invalidate)(self, _cmd);
+        tDLHookDepth--;
+    }
+}
+
+static CFTimeInterval swizzled_DL_timestamp(id self, SEL _cmd) {
+    SidecarDLState *st = objc_getAssociatedObject(self, kDLStateKey);
+    if (st && st->_inSyntheticTick) {
+        return st->_syntheticTimestamp;
+    }
+    return gOrigDL_timestamp ? ((CFTimeInterval (*)(id, SEL))gOrigDL_timestamp)(self, _cmd) : 0.0;
+}
+
+static CFTimeInterval swizzled_DL_duration(id self, SEL _cmd) {
+    SidecarDLState *st = objc_getAssociatedObject(self, kDLStateKey);
+    if (st && st->_inSyntheticTick) {
+        return st->_syntheticDuration;
+    }
+    return gOrigDL_duration ? ((CFTimeInterval (*)(id, SEL))gOrigDL_duration)(self, _cmd) : (1.0 / 60.0);
+}
+
+static CFTimeInterval swizzled_DL_targetTimestamp(id self, SEL _cmd) {
+    SidecarDLState *st = objc_getAssociatedObject(self, kDLStateKey);
+    if (st && st->_inSyntheticTick) {
+        return st->_syntheticTargetTimestamp;
+    }
+    return gOrigDL_targetTimestamp ? ((CFTimeInterval (*)(id, SEL))gOrigDL_targetTimestamp)(self, _cmd) : 0.0;
+}
+
+static void installDisplayLinkHooksOnce(Class dlCls) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!dlCls) return;
+        gOrigDL_preferredFPS = replaceInstanceMethod(dlCls, @selector(preferredFramesPerSecond), (IMP)swizzled_DL_preferredFPS);
+        gOrigDL_setPreferredFPS = replaceInstanceMethod(dlCls, @selector(setPreferredFramesPerSecond:), (IMP)swizzled_DL_setPreferredFPS);
+        gOrigDL_preferredRange = replaceInstanceMethod(dlCls, @selector(preferredFrameRateRange), (IMP)swizzled_DL_preferredRange);
+        gOrigDL_setPreferredRange = replaceInstanceMethod(dlCls, @selector(setPreferredFrameRateRange:), (IMP)swizzled_DL_setPreferredRange);
+        gOrigDL_frameInterval = replaceInstanceMethod(dlCls, @selector(frameInterval), (IMP)swizzled_DL_frameInterval);
+        gOrigDL_setFrameInterval = replaceInstanceMethod(dlCls, @selector(setFrameInterval:), (IMP)swizzled_DL_setFrameInterval);
+        gOrigDL_setPaused = replaceInstanceMethod(dlCls, @selector(setPaused:), (IMP)swizzled_DL_setPaused);
+        gOrigDL_invalidate = replaceInstanceMethod(dlCls, @selector(invalidate), (IMP)swizzled_DL_invalidate);
+        gOrigDL_timestamp = replaceInstanceMethod(dlCls, @selector(timestamp), (IMP)swizzled_DL_timestamp);
+        gOrigDL_duration = replaceInstanceMethod(dlCls, @selector(duration), (IMP)swizzled_DL_duration);
+        gOrigDL_targetTimestamp = replaceInstanceMethod(dlCls, @selector(targetTimestamp), (IMP)swizzled_DL_targetTimestamp);
+
+        if (gLoggingEnabled) {
+            writeLog([NSString stringWithFormat:@"Hooked CADisplayLink(%@): setPFPS=%s setRange=%s setPaused=%s inv=%s ts=%s dur=%s",
+                      NSStringFromClass(dlCls),
+                      gOrigDL_setPreferredFPS ? "OK" : "NO",
+                      gOrigDL_setPreferredRange ? "OK" : "NO",
+                      gOrigDL_setPaused ? "OK" : "NO",
+                      gOrigDL_invalidate ? "OK" : "NO",
+                      gOrigDL_timestamp ? "OK" : "NO",
+                      gOrigDL_duration ? "OK" : "NO"]);
+        }
+    });
+}
 
 // MARK: - CADisplayLink Creation Hooks
 
@@ -733,20 +1126,33 @@ static id makeOrWrapDisplayLink(id self, SEL _cmd, id target, SEL sel, IMP origI
         writeLog([NSString stringWithFormat:@"%@ target=%@ sel=%@ bundle=%@ wrapped=%@",
                   apiName, clsName, selName, bundlePath, wrap ? @"YES" : @"NO"]);
     }
-    if (!wrap) {
+    if (!wrap || !origIMP) {
         return origIMP ? ((id (*)(id, SEL, id, SEL))origIMP)(self, _cmd, target, sel) : nil;
     }
+
+    SidecarDLState *state = [[SidecarDLState alloc] initWithTarget:target selector:sel];
+    CADisplayLink *realLink = ((id (*)(id, SEL, id, SEL))origIMP)(self, _cmd, state, @selector(onRealDisplayLink:));
+    if (!realLink) return nil;
+
+    installDisplayLinkHooksOnce([realLink class]);
+
+    state->_link = realLink;
+    objc_setAssociatedObject(realLink, kDLStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    if (gOrigDL_setPreferredRange) {
+        tDLHookDepth++;
+        ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(realLink, @selector(setPreferredFrameRateRange:), CAFrameRateRangeMake(60.0f, 120.0f, 120.0f));
+        tDLHookDepth--;
+    }
+
     if (gLoggingEnabled) {
         [gStatsLock lock];
         [gActiveTargets addObject:[NSString stringWithFormat:@"%@.%@", clsName, selName]];
         gLastEffectiveHz = 120.0;
         [gStatsLock unlock];
     }
-    return [[Sidecar120DisplayLink alloc] initWithTarget:target
-                                                selector:sel
-                                           origCreateIMP:origIMP
-                                               createObj:self
-                                               createSel:_cmd];
+
+    return realLink;
 }
 
 static id swizzled_CADisplayLink_create(id self, SEL _cmd, id target, SEL sel) {
@@ -762,12 +1168,16 @@ static id swizzled_UIScreen_displayLinkCreate(id self, SEL _cmd, id target, SEL 
 static IMP replaceInstanceMethod(Class cls, SEL sel, IMP newImp) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NULL;
+    IMP cur = method_getImplementation(m);
+    if (cur == newImp) return cur;
     return method_setImplementation(m, newImp);
 }
 
 static IMP replaceClassMethod(Class cls, SEL sel, IMP newImp) {
     Method m = class_getClassMethod(cls, sel);
     if (!m) return NULL;
+    IMP cur = method_getImplementation(m);
+    if (cur == newImp) return cur;
     return method_setImplementation(m, newImp);
 }
 
@@ -775,6 +1185,11 @@ static dispatch_source_t gReporterTimer = NULL;
 
 __attribute__((constructor))
 static void sidecar_120hz_init(void) {
+    gTagSkip = @(0);
+    gTagPresent = @(1);
+    gTagPresented = @(2);
+    gTagSkipped = @(-1);
+
     const char *logEnv = getenv("SIDECAR_120HZ_LOG");
     gLoggingEnabled = (logEnv && strcmp(logEnv, "1") == 0);
 
@@ -805,13 +1220,13 @@ static void sidecar_120hz_init(void) {
         gOrigNSScreenMaxFPS = replaceInstanceMethod(nsScreenCls, @selector(maximumFramesPerSecond), (IMP)swizzled_NSScreen_maxFPS);
     }
 
-    // 2. Targeted CAMetalLayer VSync bypass (MTLCommandBuffer hooked lazily on first nextDrawable)
+    // 2. Targeted CAMetalLayer VSync bypass & epoch tagging
     Class metalLayerCls = [CAMetalLayer class];
     SEL setSyncSel = NSSelectorFromString(@"setDisplaySyncEnabled:");
     gOrigMetalSetDisplaySyncEnabled = replaceInstanceMethod(metalLayerCls, setSyncSel, (IMP)swizzled_Metal_setDisplaySyncEnabled);
     gOrigMetalNextDrawable = replaceInstanceMethod(metalLayerCls, @selector(nextDrawable), (IMP)swizzled_Metal_nextDrawable);
 
-    // 3. Phase-locked Hybrid CADisplayLink creation hooks
+    // 3. Real CADisplayLink + CFRunLoopTimer midpoint hooks
     gOrigCADisplayLinkCreate = replaceClassMethod([CADisplayLink class], @selector(displayLinkWithTarget:selector:), (IMP)swizzled_CADisplayLink_create);
     gOrigUIScreenDisplayLinkCreate = replaceInstanceMethod([UIScreen class], @selector(displayLinkWithTarget:selector:), (IMP)swizzled_UIScreen_displayLinkCreate);
 
@@ -851,9 +1266,8 @@ static void sidecar_120hz_init(void) {
             if (dlCopy.count > 0 || mtCopy.count > 0) {
                 NSString *dlStr = computeWindowStats(@"[DISPLAYLINK]", dlCopy);
                 NSString *mtStr = computeWindowStats(@"[METAL]", mtCopy);
-                writeLog([NSString stringWithFormat:@"%@ effHz=%.0f active120=%d nativeHi=%d drops=%llu repaintAvg=%.2fms repaintMax=%.2fms targets=[%@]",
-                          dlStr, effHz, atomic_load(&gActive120LinkCount), atomic_load(&gNativeHighRefresh) ? 1 : 0,
-                          drops, repAvg, repMax, targetsStr]);
+                writeLog([NSString stringWithFormat:@"%@ effHz=%.0f active120=%d drops=%llu repaintAvg=%.2fms repaintMax=%.2fms targets=[%@]",
+                          dlStr, effHz, atomic_load(&gActive120LinkCount), drops, repAvg, repMax, targetsStr]);
                 writeLog([NSString stringWithFormat:@"%@ drawable=%.0fx%.0f displaySync=%d nextWaitAvg=%.2fms nextWaitMax=%.2fms presented=%llu skipped=%llu",
                           mtStr, dSize.width, dSize.height, syncState, waitAvg, waitMax, presented, skipped]);
             }

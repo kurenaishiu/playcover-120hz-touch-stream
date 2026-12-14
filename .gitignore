@@ -16,3 +16,4 @@ build_out/
 credentials/
 sunshine_state.json
 sunshine.conf
+upstream/

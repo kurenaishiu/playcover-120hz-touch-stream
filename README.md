@@ -1,77 +1,103 @@
-# PlayCover 120Hz Touch Streaming Toolkit (macOS → iPad)
+# PlayCover 120Hz Toolkit & Touch Streaming (macOS → iPad)
 
-為 Apple Silicon Mac 上透過 **PlayCover** 執行的 iOS 遊戲解除 **120Hz 主迴圈與多指觸控串流** 工具集。
+為 Apple Silicon Mac 上透過 **PlayCover** 執行的 iOS 遊戲提供兩種以 120Hz 為主軸的方案：直接使用 macOS **Sidecar** 的輕量高幀率主迴圈包裝模組，以及搭配 **Sunshine + VoidLink + DeskPad** 的低延遲真 120Hz 串流方案。
 
-針對不同網路與顯示需求，本倉庫提供兩種方案：
+針對不同網路與顯示需求，可依環境選擇：
 
 | 方案 | 適合情境 | 螢幕視覺 | 遊戲主迴圈 | 觸控來源 | 安裝複雜度 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **預設推薦：`sidecar-120hz/`**（本頁） | 校園網／公用網／無專用路由器，直接用 macOS **Sidecar** | **60 Hz**（受限 Sidecar 硬體上限） | 支援高幀率 `CADisplayLink` 之遊戲可達約 **120 Hz** | macOS + Sidecar 原生直通（不需外掛橋接） | **1 行指令（~2 秒）** |
+| **快速方案：`sidecar-120hz/`**（本頁） | 校園網／公用網／無專用路由器，直接用 macOS **Sidecar** | **60 Hz**（受限 Sidecar 硬體上限） | 支援高幀率 `CADisplayLink` 之遊戲可達約 **120 Hz** | macOS + Sidecar 原生直通（不需外掛橋接） | **執行安裝腳本（約數秒）** |
 | **進階完整方案：[Sunshine + VoidLink + DeskPad](docs/sunshine-voidlink-120hz.md)** | 家中或宿舍備有可鎖 **5GHz Channel 149** 的專用分享器（或舊版 macOS Sidecar 無多指觸控） | **真 120 Hz** | **真 120 Hz**（綁定 120Hz 虛擬螢幕） | `RemoteTouchBridge` 原生多指注入 | 需自編 Sunshine / DeskPad / PlayTools |
 
 > **定位說明**：Sidecar 模式**不改變** Sidecar 60Hz 的顯示上限，而是讓支援高幀率 `CADisplayLink` 回呼的遊戲以約 **120 Hz** 更新主迴圈，再透過 **2:1 呈現抽幀**將畫面輸出至 60Hz Sidecar；在實測的 120 FPS Unity 賽車手遊中可明顯改善操作與轉向跟手度，但是否每個遊戲都能獲得完整 120Hz 物理更新，以及高幀率下的畫面流暢度表現，皆依各遊戲引擎實作而定。
 
 ---
 
-## 快速安裝與還原（`sidecar-120hz/`）
+## 前置條件與環境需求（`sidecar-120hz/`）
+
+執行安裝腳本前，請先確認以下條件：
+
+- **Apple Silicon Mac** 與支援 **Sidecar** 的 iPad。
+- **macOS 版本**：以下觸控直通與 Sidecar 實測皆在 **macOS 27.0.1** 完成（較舊版 macOS Sidecar 若不支援直接將手指多點觸控轉發進 PlayCover / UIKit 視窗，請改用進階方案 [Sunshine + VoidLink + DeskPad](docs/sunshine-voidlink-120hz.md)）。
+- **PlayCover 已安裝於 `/Applications/PlayCover.app`**（腳本會直接以其中內建的原版 `PlayTools.framework` 為基底）。
+- **已安裝 Xcode Command Line Tools**（編譯腳本需呼叫 `clang` 與 `xcrun`；若尚未安裝請先執行 `xcode-select --install`）。
+- **目標遊戲需求**：需支援 120 FPS 設定，且採用 **Metal（`CAMetalLayer`）** 渲染。
+
+---
+
+## 安裝、快速上手與還原
 
 > **⚠️ 執行腳本前請先注意**：
 > 1. 請先 **`Cmd + Q` 完全關閉所有執行中的 PlayCover 遊戲**。
-> 2. `install_sidecar_120hz.sh` 與 `restore_stock_playtools.sh` 會直接覆蓋 `~/Library/Frameworks/PlayTools.framework`，**不會自動建立備份**，也不會自動檢查 macOS / PlayCover 版本。若你先前裝過自編的 `RemoteTouchBridge` 客製版 `PlayTools.framework`，請先自行備份；執行 `restore_stock_playtools.sh` 會從 `/Applications/PlayCover.app` 還原為官方原版。
+> 2. `install_sidecar_120hz.sh` 與 `restore_stock_playtools.sh` 會直接覆蓋 `~/Library/Frameworks/PlayTools.framework`，**不會自動建立備份**，也不會自動檢查 macOS / PlayCover 版本。若你先前裝過自編的 `RemoteTouchBridge` 客製版 `PlayTools.framework`，請先自行備份；執行 `restore_stock_playtools.sh` 會從 `/Applications/PlayCover.app` 複製官方原版覆蓋至 `~/Library/Frameworks/PlayTools.framework`（即使安裝前該目錄下原本沒有 `PlayTools.framework`）。
 
 ```bash
 git clone https://github.com/kurenaishiu/playcover-120hz-touch-stream.git
 cd playcover-120hz-touch-stream
 
-# 一鍵編譯並安裝（直接以 /Applications/PlayCover.app 內建原版 PlayTools 為基底動態 re-export，不動遊戲 .app 本體）
+# 編譯並安裝（直接以 /Applications/PlayCover.app 內建原版 PlayTools 為基底動態 re-export，不動遊戲 .app 本體）
 ./sidecar-120hz/install_sidecar_120hz.sh
 
 # 需要還原成 PlayCover 官方原版 PlayTools.framework 時執行：
 ./sidecar-120hz/restore_stock_playtools.sh
 ```
 
-> 安裝完成後只要重開遊戲即可套用（單開 PlayCover 啟動器本體不會載入 `PlayTools.framework`）；建議**在 PlayCover 內為該遊戲關閉鍵盤映射（`keymapping = false`）**，以直接使用 iPad Sidecar 的多指觸控。
+### 快速上手流程（Quick Start）
+
+1. 完全關閉執行中的 PlayCover 遊戲並執行上述安裝腳本。
+2. 開啟 macOS **系統設定 → 顯示器** 連接 iPad **Sidecar**（建議關閉 Sidecar 側邊欄與觸控列以減少邊緣誤觸）。
+3. 在 PlayCover 啟動器內打開目標遊戲設定，建議**關閉鍵盤映射（`keymapping = false`）**，以直接使用 iPad Sidecar 的原生多指觸控。
+4. 啟動遊戲並將視窗拖曳／放大至 iPad 的 Sidecar 螢幕上。
+5. 於遊戲內畫面設定切換至 **120 FPS**（或高幀率選項）。
+
+> 註：單開 PlayCover 啟動器本體不會載入 `PlayTools.framework`，只有在透過 PlayCover 開啟 iOS App／遊戲時才會載入。
 
 ---
 
-## 系統環境與 Sidecar 觸控來源說明
+## Sidecar 原生觸控實測來源說明
 
-- **觸控採樣率並非本 wrapper 提升**：`sidecar_120hz.m` **完全沒有**攔截或修改觸控事件流（正式版刻意移除 `UIApplication.sendEvent:` hook 以縮小接觸面）。~115–120 Hz 多指觸控是由 **macOS + iPadOS 無線 Sidecar（Wi-Fi / AWDL 直連）原生提供**。
-- **實測環境與量測方式**：
-  - 測試主機環境為 **Apple Silicon + macOS 27.0.1 + 無線 Sidecar**（當時未紀錄 iPadOS 確切小版本號）。
-  - **獨立 Catalyst（`UIKit`）視窗測試**：量測單指拖曳回呼 `touchesMoved` 的時間戳間隔中位數為 `8.37–8.41 ms`（`n = 5,731`，`avgCoalescedPerCallback = 1.00`，最高同時 5 指）。註：此處回報的 `p50` 屬於 UIKit 事件送達間隔中位數，並非直接讀取硬體觸控 IC 規格，亦未額外過濾系統 `predictedTouches`。
-  - **對局內臨時診斷測試**：量測遊戲內收到的 `UITouchPhaseMoved` 事件間隔中位數為 `8.18–9.23 ms`。
-- **舊版 macOS 注意事項**：較舊版本的 macOS Sidecar 若不支援直接將手指多點觸控轉發進 PlayCover / UIKit 視窗（手指點擊無反應），請改用進階方案 [Sunshine + VoidLink + DeskPad](docs/sunshine-voidlink-120hz.md)。
+- **觸控傳遞率並非本 wrapper 提升**：`sidecar_120hz.m` **完全沒有**攔截或修改觸控事件流（正式版刻意移除 `UIApplication.sendEvent:` hook 以縮小接觸面）。高頻多指觸控是由 **macOS + iPadOS 無線 Sidecar（Wi-Fi / AWDL 直連）原生提供**。
+- **實測環境與量測數據（macOS 27.0.1 + 無線 Sidecar，當時未紀錄 iPadOS 確切小版本號）**：
+  - **獨立 Catalyst（`UIKit`）視窗測試（單指拖曳）**：量測 `touchesMoved` 回呼時間戳間隔中位數為 `8.37–8.41 ms`（`n = 5,731`，`avgCoalescedPerCallback = 1.00`）。註：此處回報的 `p50` 屬於 UIKit 事件送達間隔中位數，並非直接讀取硬體觸控 IC 規格，亦未額外過濾系統 `predictedTouches`。
+  - **多指觸控觀察**：同一獨立 Catalyst 測試視窗內可同時穩定接收高達 **5 指**觸控。
+  - **對局內臨時診斷測試**：於賽車遊戲實戰對局內量測 `UITouchPhaseMoved` 事件間隔中位數為 `8.18–9.23 ms`。
 
 ---
 
-## 運作原理與已知限制
+## 運作原理與已知邊界
 
 `sidecar-120hz/` 以輕量級 Objective-C re-export 動態庫包裝原版 `PlayTools.framework`（不需重編 `PlayTools` / `SwordRPC`）：
 
-1. **螢幕高刷新率回報**：Swizzle `UIScreen` 與 `NSScreen` 的 `maximumFramesPerSecond` 無條件回傳 `120`，使遊戲內解鎖 120 FPS 設定選項。
-2. **`CADisplayLink` 雙模與 VSync 相位鎖定**：
-   - 當遊戲**明確將目標幀率設為 `<= 60 Hz`** 時，維持走系統原生 `CADisplayLink` VSync；若未指定目標幀率（預設 `0`）或請求 `> 60 Hz`，則加入 `gActive120LinkCount` 引用計數並進入高幀率排程。
-   - **VSync 相位鎖定（`> 60 Hz`）**：保留真實 60Hz `CADisplayLink` 在每個硬體 VSync 觸發 **Tick A**，並安排單發高精度計時器於中點（`+duration/2`，即 `+8.33 ms`）觸發 **Tick B**；若偵測到目前所在顯示器原生刷新率已達 `>= ~95 Hz`（`duration <= 10.5 ms`，例如真 120Hz 外接螢幕或 DeskPad），則自動退場直通不補幀、不抽幀。
+1. **螢幕高刷新率回報**：Swizzle `UIScreen` 與 `NSScreen` 的 `maximumFramesPerSecond` 回傳 `120`，使遊戲內解鎖 120 FPS 設定選項。
+2. **真實 `CADisplayLink` + `CFRunLoopTimer` 相位鎖定補幀**：
+   - 建立時直接回傳**原生 `CADisplayLink` 實例**（以輕量 trampoline + `objc_setAssociatedObject` 掛載狀態，並 swizzle `CADisplayLink` 的設定與 `timestamp`／`duration`／`targetTimestamp` 屬性），不再使用自建假 Proxy 物件。
+   - **僅於目標幀率 `> 60 Hz`（或未設定 `preferredFramesPerSecond` / `preferredFrameRateRange`）且該 `CADisplayLink` 目前在 ~60Hz 螢幕（週期 `14–20 ms`）實際執行時**，維持原生 60Hz VSync 觸發 **Tick A**，並在當下執行緒的 `CFRunLoop` 與現行 mode 排入一個容忍度為 `0`（`CFRunLoopTimerSetTolerance(timer, 0)`）的單發 **`CFRunLoopTimer`**，於 **`link.timestamp + realDur / 2`**（即硬體 VSync 後 `+8.33 ms`）觸發 **Tick B**（附 `0.85 × realDur` 超時防重疊保護與 `inFlight` 互斥保護）。
+   - 當遊戲**明確將幀率設為 `<= 60 Hz`**，或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
    - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，避免誤攔 `WebKit`、`UIKit` 等系統內部 `CADisplayLink`。
-3. **`CAMetalLayer` 與 2:1 呈現抽幀**：
-   - 僅於偵測為主圖層（目前所見像素面積最大且 `>= 600 × 400` 的 `CAMetalLayer`）且 120Hz 模式啟用時，關閉 `displaySyncEnabled` 並對 `MTLCommandBuffer.presentDrawable*` 做 2:1 奇／偶幀抽幀（只呈現一半給 60Hz Sidecar，避免 `nextDrawable` 在 60Hz WindowServer 畫布池排隊卡死）。
+3. **主 `CAMetalLayer` 狀態切換與 VSync Epoch 2:1 抽幀**：
+   - 於主執行緒檢查圖層所屬 `UIView` / `UIWindow` 可見性與螢幕原生刷新率，僅針對目前可見的主遊戲 `CAMetalLayer`（尺寸 `>= 600 × 400`，避免被同尺寸隱藏疊層搶佔）進行處理。
+   - **狀態切換式 `displaySyncEnabled` 控制**：僅在進入與離開 120Hz 模式時切換一次 `displaySyncEnabled`（進入時記錄遊戲原本設定再設為 `NO`，離開時還原遊戲原本設定），不在每幀 `nextDrawable` 強制覆寫。
+   - **VSync Epoch 畫布標記**：於 `nextDrawable` 取得 `CAMetalDrawable` 時比對由 Tick A 遞增的全域 `gVSyncEpoch` 與最小間隔（`>= 10.5 ms`，超時補底 `22 ms`），將「呈現／跳過」標籤直接貼在該 `drawable` 上，再由透過執行期 `MTLCommandBuffer` 類別掃描掛載的 `presentDrawable*` 讀取標籤執行 2:1 抽幀（即使中間偶發掉幀或出現額外 command buffer，下一 VSync 週期亦會自動校正，不造成永久奇偶反轉）。
 
 ### 誠實揭露的已知邊界（使用與審查參考）
 
-- **抽幀奇偶相位於極端卡頓時可能反轉**：目前 `presentDrawable*` 以全域計數器奇偶交替，並未逐幀綁定 Tick A / Tick B 身分；若單幀掉幀或多出一個 command buffer，呈現奇偶可能偏移半幀直到該局結束重切幀率。此外，120Hz 模式下 `presentDrawable:afterMinimumDuration:` / `atTime:` 會改以即時 `presentDrawable:` 呈現，被跳過的畫布亦不會觸發 `addPresentedHandler:`。
-- **被跳過呈現的偶數幀仍會執行完整 GPU 算圖**：2:1 抽幀目的是解開 60Hz `nextDrawable` 排隊阻塞，**不會降低 GPU 算圖負載**。
-- **不建議混合多目標幀率或非 60/120Hz 螢幕**：2× 中點補幀邏輯是針對 60Hz Sidecar ＋ 120Hz 遊戲設計；若遊戲請求 90Hz 仍會按預設兩倍／120Hz 處理。
-- **Proxy 非真 `CADisplayLink` 子類別**：僅覆寫 `isKindOfClass:`，若遊戲以 `isMemberOfClass:` 或自訂未實作 selector 檢查則可能不相容；另主 Metal 圖層以最大像素面積猜測、非多視窗精確匹配，若遊戲開啟大型疊層或離屏 Metal 視圖且尺寸大於等於主畫面，可能發生誤判。
+- **僅適用 Metal（`CAMetalLayer`）渲染遊戲**：抽幀機制只處理 `CAMetalLayer` 與 `MTLCommandBuffer`，非 Metal 渲染管線的遊戲不在適用範圍內。
+- **高刷新率顯示器上的直通程度限制**：在 75Hz／90Hz／120Hz 螢幕上本模組雖會自動停用補幀與 2:1 抽幀，但 `CADisplayLink` 仍由 trampoline 轉呼叫目標，且 `UIScreen` / `NSScreen.maximumFramesPerSecond` 仍全域回傳 `120`。
+- **跨執行緒渲染佇列之近似限制與呈現語意調整**：由於 Unity 等引擎常於獨立的 Render Thread 呼叫 `nextDrawable`，VSync Epoch 標記屬於高機率對齊 60Hz VSync 節奏而非嚴格跨執行緒證明；此外，2:1 抽幀模式下 `presentDrawable:afterMinimumDuration:` / `atTime:` 會改以即時 `presentDrawable:` 呈現，被跳過的畫布亦不會觸發 `addPresentedHandler:`。
+- **被跳過呈現的幀仍會執行完整 GPU 算圖**：2:1 抽幀目的是解開 60Hz `nextDrawable` 排隊阻塞，**不會降低 GPU 算圖負載**。
 - **全域套用至所有 PlayCover App**：目前無 Bundle ID 白名單，只要安裝就會對所有 PlayCover 遊戲生效；對反作弊敏感的線上遊戲或不想改動的帳號，建議先以測試帳號確認相容性。
 
 ---
 
-## 實測對照數據（`SIDECAR_120HZ_LOG=1`）
+## 實測對照數據與診斷日誌（`SIDECAR_120HZ_LOG=1`）
 
-> 預設完全靜默不寫 log；執行遊戲前設定環境變數 `SIDECAR_120HZ_LOG=1`，即可於 `/tmp/sidecar_120hz.log`（或容器內 `tmp/sidecar_120hz.log`）查看每 3 秒統計。
+> 預設完全靜默不寫 log；如需於執行遊戲時記錄每 3 秒統計，先完全關閉遊戲，再於終端機透過 `open --env` 啟動該 PlayCover App：
+> ```bash
+> open --env SIDECAR_120HZ_LOG=1 ~/Library/Containers/io.playcover.PlayCover/Applications/<YourGame>.app
+> ```
+> 日誌會輸出至 `/tmp/sidecar_120hz.log`（或遊戲容器內的 `tmp/sidecar_120hz.log`）。
 
-以下對照表採集自**初版自由運行 120Hz 計時器實作（於 VSync 相位鎖定重構 `1e76be2` 之前）**同一款 120 FPS 賽車遊戲對局內之 3 秒視窗 log，用以驗證「2:1 `presentDrawable` 抽幀是否真的解除 `nextDrawable` 的 60Hz 阻塞」：
+以下對照表採集自**初版自由運行 120Hz 計時器實作（於 VSync 相位鎖定與 VSync Epoch 重構之前）**同一款 120 FPS 賽車遊戲對局內之 3 秒視窗 log，用以驗證「2:1 `presentDrawable` 抽幀是否真的解除 `nextDrawable` 的 60Hz 阻塞」：
 
 | 測試版本（重構前對照實測） | `DISPLAYLINK`（3 秒） | `METAL nextDrawable`（3 秒） | `nextDrawable` 等待 | 呈現 / 跳過 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -94,15 +120,15 @@ cd playcover-120hz-touch-stream
 
 ```text
 .
-├── README.md                         # 本頁：Sidecar 120Hz 模式（預設推薦）與專案總覽
+├── README.md                         # 本頁：Sidecar 120Hz 模式（快速方案）與專案總覽
 ├── LICENSE                           # GPL-3.0
 ├── THIRD_PARTY_LICENSES.md           # 上游與各模組授權說明
 ├── docs/
 │   └── sunshine-voidlink-120hz.md    # 進階方案：Sunshine + VoidLink + DeskPad 真 120Hz 完整指南
 ├── sidecar-120hz/
 │   ├── sidecar_120hz.m               # Sidecar VSync 相位鎖定 120Hz Re-export 包裝模組
-│   ├── install_sidecar_120hz.sh      # 一鍵編譯並安裝 Sidecar 120Hz PlayTools
-│   └── restore_stock_playtools.sh    # 一鍵從 PlayCover.app 還原官方原版 PlayTools
+│   ├── install_sidecar_120hz.sh      # 編譯並安裝 Sidecar 120Hz PlayTools
+│   └── restore_stock_playtools.sh    # 從 PlayCover.app 還原官方原版 PlayTools
 ├── patches/                          # 進階方案上游補丁（Sunshine / PlayTools / DeskPad）
 │   ├── sunshine-v2026.914.233613.patch
 │   ├── playtools-32ec1cc.patch
