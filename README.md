@@ -72,17 +72,20 @@ cd playcover-120hz-touch-stream
 2. **真實 `CADisplayLink` + `CFRunLoopTimer` 相位鎖定補幀**：
    - 建立時直接回傳**原生 `CADisplayLink` 實例**（以輕量 trampoline + `objc_setAssociatedObject` 掛載狀態，並 swizzle `CADisplayLink` 的設定與 `timestamp`／`duration`／`targetTimestamp` 屬性），不再使用自建假 Proxy 物件。
    - **僅於目標幀率 `> 60 Hz`（或未設定 `preferredFramesPerSecond` / `preferredFrameRateRange`）且該 `CADisplayLink` 目前在 ~60Hz 螢幕（週期 `14–20 ms`）實際執行時**，維持原生 60Hz VSync 觸發 **Tick A**，動態量測 macOS `CADisplayLink.timestamp` 至主執行緒喚醒的基底延遲偏移（`baseOffset`），並在當下執行緒的 `CFRunLoop`（`kCFRunLoopCommonModes`）排入容忍度為 `0`（`CFRunLoopTimerSetTolerance(timer, 0)`）的單發 **`CFRunLoopTimer`**，於 **`link.timestamp + baseOffset + realDur / 2`** 觸發 **Tick B**（附 `0.85 × realDur` 超時防重疊保護與 `inFlight` 互斥保護）。
-   - 當遊戲**明確將幀率設為 `<= 60 Hz`**（包含以舊版 `frameInterval` 指定 30 FPS 的大廳場景，自動換算回 `preferredFramesPerSecond` 並將底層 `frameInterval` 維持 `1`，避免在 60Hz 顯示器上被誤除以倍數掉成 15 FPS），或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
-   - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，並排除背景監控型 SDK（如 `*FrameMonitor*`），避免誤攔 `WebKit`、`UIKit` 或遙測監控 `CADisplayLink` 幹擾主迴圈；同時針對多 link 同週期觸發做 VSync 時槽去重，確保 `gVSyncEpoch` 每個 60Hz 週期只推進一格。
-3. **主 `CAMetalLayer` 保護與 VSync Epoch 2:1 抽幀（保留硬體 VSync）**：
+   - 當遊戲**明確將幀率設為 `<= 60 Hz`**（包含偵測到舊版 `frameInterval` 時，因模組回報螢幕上限為 120Hz，會先假設遊戲是以 120Hz 為基準計算並依 `120 / frameInterval` 換算目標幀率，再將底層 `frameInterval` 維持 `1` 避免於 60Hz 顯示器被誤除以倍數掉成半幀），或視窗移至非 60Hz 顯示器（實測刷新週期 `< 14 ms` 或 `> 20 ms`，涵蓋 75Hz、90Hz、120Hz、144Hz 螢幕）時，自動不啟動補幀與抽幀並直通該顯示器原生刷新節奏。
+   - 嚴格以 `NSBundle bundleForClass:` 是否屬於主 App 目錄過濾目標，並透過類別名稱子字串比對排除背景監控型 SDK（內建過濾 `*FrameMonitor*` 與 `RMThread*`），避免誤攔 `WebKit`、`UIKit` 或遙測監控 `CADisplayLink` 幹擾主迴圈；同時針對多 link 同週期觸發做 VSync 時槽去重（去重門檻約半週期），確保單一顯示器下 `gVSyncEpoch` 每個 60Hz 週期只推進一格。
+3. **主 `CAMetalLayer` 保護與 VSync Epoch 2:1 抽幀（不覆寫 `displaySyncEnabled`）**：
    - 於主執行緒檢查圖層所屬 `UIView` / `UIWindow` 可見性與螢幕原生刷新率，僅針對目前可見的主遊戲 `CAMetalLayer`（尺寸 `>= 600 × 400`）進行抽幀管理。
-   - **保留原始 `displaySyncEnabled`（不攔截 `setDisplaySyncEnabled:`）**：維持硬體 60Hz VSync 節奏以保留與原生 60 FPS 同等級的送顯平順度，僅在 120Hz 模式確保 `maximumDrawableCount >= 3`，配合 `presentDrawable` 2:1 抽幀讓被跳過的畫布立即歸還池中，不阻塞 `nextDrawable`。
+   - **保留遊戲／系統原始 `displaySyncEnabled`（不攔截 `setDisplaySyncEnabled:`，也不強制寫入 `1`）**：若遊戲依 macOS `CAMetalLayer` 預設開啟硬體 VSync（`displaySync=1`），即可直接沿用原生 60Hz VSync 節奏與送顯平順度；僅在 120Hz 抽幀模式確保 `maximumDrawableCount >= 3`，配合 `presentDrawable` 2:1 抽幀讓被跳過的畫布立即歸還池中，不阻塞 `nextDrawable`。
    - **VSync Epoch 畫布標記與防連送保護**：於 `nextDrawable` 取得 `CAMetalDrawable` 時比對 Tick A 遞增的 `gVSyncEpoch`、防連送旗標與最小間隔（`>= 13.5 ms`，防餓死保底 `22 ms`），將「呈現／跳過」標籤直接貼在該 `drawable` 上，再由 `MTLCommandBuffer.presentDrawable*` 讀取執行 2:1 抽幀（中間偶發掉幀時下一週期會自動校正，不造成永久奇偶反轉）。
 
 ### 誠實揭露的已知邊界（使用與審查參考）
 
 - **僅適用 Metal（`CAMetalLayer`）渲染遊戲**：抽幀機制只處理 `CAMetalLayer` 與 `MTLCommandBuffer`，非 Metal 渲染管線的遊戲不在適用範圍內。
 - **高刷新率顯示器上的直通程度限制**：在 75Hz／90Hz／120Hz 螢幕上本模組雖會自動停用補幀與 2:1 抽幀，但 `CADisplayLink` 仍由 trampoline 轉呼叫目標，且 `UIScreen` / `NSScreen.maximumFramesPerSecond` 仍全域回傳 `120`。
+- **`maximumDrawableCount` 只升不降**：進入 120Hz 模式時會將主圖層的 `maximumDrawableCount` 拉高至至少 `3`，離開 120Hz 模式時不會還原遊戲原本設定（若遊戲原先刻意設為 `2`，之後仍會維持 `3`）。
+- **`baseOffset` 與 `gVSyncEpoch` 跨螢幕／跨模式邊界**：`baseOffset` EMA 估計值會在切換顯示器或由 `<= 60 Hz` 模式切入 120Hz 時沿用（向上收斂較慢，若舊值偏低約需 ~1 秒重新爬升收斂）；另外 `gVSyncEpoch` 去重門檻為半週期（`~8.33 ms`），若多螢幕同時存在多個 120Hz link 且相位差大於半週期，仍可能於同一週期推進兩格。
+- **針對常見 Unity 遊戲／SDK 的經驗假設**：`frameInterval` 換算假設遊戲是依據我們回報的 120Hz 計算倍數（若某遊戲寫死以 60Hz 為基準設定 `frameInterval = 2` 以求 30 FPS，會被換算成 60 FPS）；遙測 link 過濾亦寫死比對 `*FrameMonitor*` 與 `RMThread*`，其他名稱的第三方監控 SDK 則未涵蓋。
 - **跨執行緒渲染佇列之近似限制與呈現語意調整**：由於 Unity 等引擎常於獨立的 Render Thread 呼叫 `nextDrawable`，VSync Epoch 標記屬於高機率對齊 60Hz VSync 節奏而非嚴格跨執行緒證明；此外，2:1 抽幀模式下 `presentDrawable:afterMinimumDuration:` / `atTime:` 會改以即時 `presentDrawable:` 呈現，被跳過的畫布亦不會觸發 `addPresentedHandler:`。
 - **被跳過呈現的幀仍會執行完整 GPU 算圖**：2:1 抽幀目的是解開 60Hz `nextDrawable` 排隊阻塞，**不會降低 GPU 算圖負載**。
 - **全域套用至所有 PlayCover App**：目前無 Bundle ID 白名單，只要安裝就會對所有 PlayCover 遊戲生效；對反作弊敏感的線上遊戲或不想改動的帳號，建議先以測試帳號確認相容性。
@@ -107,7 +110,7 @@ cd playcover-120hz-touch-stream
 
 > **小提醒**：
 > - 啟用 2:1 抽幀時，因為一半 `CAMetalDrawable` 未送顯，Apple 內建 **Metal HUD** 計數器可能停在切換前的舊數值不再更新；要驗證實際主迴圈頻率，請使用上方的 `SIDECAR_120HZ_LOG=1` 指令。
-> - 本版在 Mac 端已維持與原生 60 FPS 同等級的硬體 VSync（`displaySync=1`、每 3 秒精準送顯 `180` 幀），若無線 Sidecar 仍感輕微傳輸抖動，改以 **USB-C 有線連接 Sidecar** 可進一步降低無線傳送微頓。
+> - 本版不覆寫遊戲的 `displaySyncEnabled` 設定；在預設開啟硬體 VSync（`displaySync=1`）的實測遊戲中可於 Mac 端每 3 秒精準送顯 `180` 幀。若無線 Sidecar 仍感輕微傳輸抖動，改以 **USB-C 有線連接 Sidecar** 可進一步降低無線傳送微頓。
 
 ---
 
