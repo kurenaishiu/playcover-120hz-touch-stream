@@ -742,22 +742,38 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     return oldTimer;
 }
 
-- (double)computeEffectiveHzLocked {
-    double hz = 120.0;
-    if (_preferredFPS > 0) {
-        hz = (double)_preferredFPS;
-    } else if (_preferredRange.preferred > 0.0f) {
-        hz = (double)_preferredRange.preferred;
-    } else if (_preferredRange.minimum > 60.0f) {
-        hz = (double)(_preferredRange.maximum > 0.0f ? _preferredRange.maximum : _preferredRange.minimum);
-    } else if (_preferredRange.maximum > 0.0f) {
+- (double)computeEffectiveHzFromRangeLocked {
+    if (_preferredRange.preferred > 0.0f) {
+        return (double)_preferredRange.preferred;
+    }
+    if (_preferredRange.minimum > 60.0f) {
+        return (double)(_preferredRange.maximum > 0.0f ? _preferredRange.maximum : _preferredRange.minimum);
+    }
+    if (_preferredRange.maximum > 0.0f) {
         if (_preferredRange.minimum > 0.0f && _preferredRange.minimum <= 60.0f) {
-            hz = 60.0;
-        } else {
-            hz = (double)_preferredRange.maximum;
+            return 60.0;
         }
-    } else if (_frameInterval > 1) {
-        hz = 120.0 / (double)_frameInterval;
+        return (double)_preferredRange.maximum;
+    }
+    return 0.0;
+}
+
+- (double)computeEffectiveHzLocked {
+    double hz = 0.0;
+    if (_lastSetWasRange) {
+        hz = [self computeEffectiveHzFromRangeLocked];
+        if (hz <= 0.0 && _preferredFPS > 0) {
+            hz = (double)_preferredFPS;
+        }
+    } else {
+        if (_preferredFPS > 0) {
+            hz = (double)_preferredFPS;
+        } else {
+            hz = [self computeEffectiveHzFromRangeLocked];
+        }
+    }
+    if (hz <= 0.0) {
+        hz = (_frameInterval > 1) ? (120.0 / (double)_frameInterval) : 120.0;
     }
     if (hz < 15.0) hz = 15.0;
     if (hz > 120.0) hz = 120.0;
@@ -877,9 +893,7 @@ static void midpointTimerCallback(CFRunLoopTimerRef timer, void *info) {
     if (timer) {
         CFRunLoopTimerSetTolerance(timer, 0.0);
         CFRunLoopRef rl = CFRunLoopGetCurrent();
-        CFRunLoopMode mode = CFRunLoopCopyCurrentMode(rl);
-        CFRunLoopAddTimer(rl, timer, mode ? mode : kCFRunLoopDefaultMode);
-        if (mode) CFRelease(mode);
+        CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
         _midpointTimer = timer;
     }
     os_unfair_lock_unlock(&_lock);
@@ -907,10 +921,16 @@ static void configureRealDisplayLinkHz(CADisplayLink *link, SidecarDLState *stat
     tDLHookDepth++;
     if (effHz <= 60.0) {
         if (useRange) {
+            if (gOrigDL_setPreferredFPS) {
+                ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), 0);
+            }
             if (gOrigDL_setPreferredRange) {
                 ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), reqRange);
             }
         } else {
+            if (gOrigDL_setPreferredRange) {
+                ((void (*)(id, SEL, CAFrameRateRange))gOrigDL_setPreferredRange)(link, @selector(setPreferredFrameRateRange:), CAFrameRateRangeDefault);
+            }
             if (gOrigDL_setPreferredFPS) {
                 ((void (*)(id, SEL, NSInteger))gOrigDL_setPreferredFPS)(link, @selector(setPreferredFramesPerSecond:), reqFPS);
             }
